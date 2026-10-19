@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model Health",
+    "description": "Probes every model's real connectivity and keeps only reachable models in the model picker."
+  }
+}

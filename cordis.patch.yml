@@ -1,0 +1,10 @@
+- insert:
+    - id: model-health
+      name: dsh-model-health
+      config:
+        autoTestOnSession: true
+        throttleMinutes: 10
+        timeoutMs: 15000
+        maxTokens: 1
+        concurrency: 3
+        filterCatalog: true
