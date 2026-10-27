@@ -17,6 +17,19 @@ window.__ModuleLoader__.load({
     const DICT = {
       zh: {
         nav: '模型健康',
+        autoLabel: '自动',
+        autoOnHint: '自动换模型已开启：当前模型限流、额度耗尽、超时或调用失败时，会自动切到下一个可用模型并继续执行',
+        autoOffHint: '点一下开启自动换模型：任何一个模型出问题（限流/额度耗尽/超时/调用失败）都自动切到可用的那个，任务不中断',
+        autoLockHint: '自动模式已开启：模型由插件接管，关闭「自动」后才能手动选择模型',
+        petTitle: '桌宠模型',
+        petSubtitle: '桌宠工作区里的对话和轮末判断都跑在这几个模型上，和上面的主工作区池分开',
+        petCount: '已选 {n} 个 · 当前可用 {ok} 个',
+        petEmpty: '还没有检测通过的模型：先点上方「一键检测」，通过的模型才会出现在这里',
+        petSaved: '已保存：桌宠池 {n} 个模型',
+        petOn: '已在这个池子里，点一下移出',
+        petOff: '点一下加进桌宠池',
+        petKept: '已选，但这次检测不可用',
+        petUnavailable: '暂不可用',
         title: '模型健康',
         subtitle:
           '点「一键检测」拉取各厂商的模型列表、按上游填好上下文等参数并逐个验证连通性；不可用的模型会自动关闭，不会出现在输入框的模型选择器里。打开本页不会自动检测。',
@@ -61,6 +74,19 @@ window.__ModuleLoader__.load({
       },
       en: {
         nav: 'Model Health',
+        autoLabel: 'Auto',
+        autoOnHint: 'Auto model switching is on: when the current model is rate limited, out of quota, times out or fails, it falls over to the next healthy model and keeps the task running',
+        autoOffHint: 'Click to turn on auto model switching: any model problem (rate limit, quota, timeout, call failure) falls over to a working model so the task never stalls',
+        autoLockHint: 'Auto mode is on: the model is managed for you. Turn Auto off to pick a model manually',
+        petTitle: 'Pet models',
+        petSubtitle: 'Talks and end-of-turn reviews inside the pet workspace run on these models, separate from the main pool above',
+        petCount: '{n} selected · {ok} available now',
+        petEmpty: 'No model has passed a test yet: run “Test all” above first, passing models show up here',
+        petSaved: 'Saved: {n} models in the pet pool',
+        petOn: 'In the pool — click to remove',
+        petOff: 'Click to add to the pet pool',
+        petKept: 'Selected, but unavailable in the last test',
+        petUnavailable: 'Unavailable',
         title: 'Model Health',
         subtitle:
           'Press “Test all” to pull each provider’s model list, fill in context and other parameters from the vendor, and verify connectivity. Models that fail are switched off and stay out of the picker. Opening this page never tests anything.',
@@ -106,7 +132,13 @@ window.__ModuleLoader__.load({
     }
 
     const CSS = `
+/* [@ 2026-10-28T02:26:00+08:00 | 卡片禁收缩,滚动条压缩裁切,桌宠池消失修复 | 修复 | E:/DSH-model-health/client.js#L134-L152 | 关联:PetPool#L573-L652]
+   根因：.mh-root 是纵向 flex 容器，子项默认 flex-shrink:1；.mh-card 又有 overflow:hidden——
+   CSS 里 flex 子项的自动最小尺寸（min-height:auto）在 overflow 非 visible 时解析为 0，
+   内容溢出触发滚动时卡片会被压到 0 高、内容被裁掉，最底部的桌宠模型池最先消失。
+   修法：所有直接子项 flex:0 0 auto，高度只由内容决定，溢出交给宿主滚动容器。 */
 .mh-root { display:flex; flex-direction:column; gap:16px; color: var(--dsw-alias-label-primary); }
+.mh-root > * { flex: 0 0 auto; }
 .mh-head { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap; }
 .mh-title { font-size:15px; font-weight:600; line-height:1.4; }
 .mh-sub { margin-top:4px; font-size:12px; line-height:1.6; color: var(--dsw-alias-label-tertiary); max-width:56ch; }
@@ -169,6 +201,17 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2);
   border-left:3px solid var(--dsw-static-deepseek-500, var(--dsw-alias-brand-primary)); }
 .mh-error { color: var(--dsw-alias-state-error-primary); }
+.mh-auto-model { display:inline-flex; align-items:center; gap:6px; height:26px; padding:0 10px; border-radius:999px;
+  font-size:12px; font-weight:500; line-height:1; cursor:pointer; white-space:nowrap; flex:none;
+  border:1px solid var(--dsw-alias-border-l2); background: transparent; color: var(--dsw-alias-label-secondary);
+  transition: background .15s, border-color .15s, color .15s; }
+.mh-auto-model:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.mh-auto-model:disabled { opacity:.6; cursor:default; }
+.mh-auto-model[aria-pressed='true'] { border-color: transparent;
+  background: var(--dsw-static-deepseek-500, #4d6bfe); color:#fff; }
+.mh-auto-dot { width:6px; height:6px; border-radius:50%; background: currentColor; opacity:.65; flex:none; }
+.mh-auto-model[aria-pressed='true'] .mh-auto-dot { opacity:1; animation: mh-auto-pulse 1.6s ease-in-out infinite; }
+@keyframes mh-auto-pulse { 0%, 100% { opacity:1; } 50% { opacity:.3; } }
 `
 
     async function request(path, init) {
@@ -475,6 +518,142 @@ window.__ModuleLoader__.load({
             ),
           )
         }),
+        h(PetPool, { key: 'pet-pool', t }),
+      )
+    }
+
+    // [@ 2026-10-27T23:24:00+08:00 | 桌宠模型区,池子勾选,计划2.5 | 项目 | E:/DSH-model-health/client.js#L499-L580]
+    // 「桌宠模型」区（计划 2.5：模型健康底部，新增）：桌宠工作区里的对话与轮末判断跑在这几个模型上，
+    // 和上方主工作区池分开。候选与健康准入完全复用 /pet 接口（那边只给 state==='ok' 的），
+    // 这里只负责让人勾选，不另立一套「能不能用」的标准。
+    function PetPool(props) {
+      const t = props.t ?? ((key) => key)
+      const [data, setData] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const [notice, setNotice] = useState('')
+
+      const load = useCallback(async () => {
+        try {
+          setData(await request('/pet'))
+          setError('')
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        }
+      }, [])
+
+      useEffect(() => {
+        load()
+      }, [load])
+
+      const save = async (models) => {
+        setBusy(true)
+        setNotice('')
+        try {
+          const out = await request('/pet', { method: 'POST', body: JSON.stringify({ models }) })
+          const selected = Array.isArray(out?.selected) ? out.selected : models
+          setData((prev) => ({
+            candidates: out?.candidates ?? prev?.candidates ?? [],
+            selected,
+            available: out?.available ?? prev?.available ?? [],
+          }))
+          setError('')
+          setNotice(t('petSaved', { n: selected.length }))
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const selected = data?.selected ?? []
+      const available = new Set(data?.available ?? [])
+      const candidates = data?.candidates ?? []
+      // 已勾选但这一轮检测掉出候选的也要列出来：不然用户看不到「我选的那个现在坏了」
+      const kept = selected.filter((key) => !candidates.some((item) => item.key === key))
+      const toggle = (key) => {
+        const next = selected.includes(key) ? selected.filter((item) => item !== key) : [...selected, key]
+        save(next)
+      }
+
+      return h(
+        'div',
+        { className: 'mh-card', key: 'pet-pool' },
+        h(
+          'div',
+          { className: 'mh-card-head' },
+          h(
+            'div',
+            { style: { minWidth: 0 } },
+            h('div', { className: 'mh-provider' }, t('petTitle')),
+            h(
+              'div',
+              { className: 'mh-pmeta' },
+              t('petSubtitle'),
+              selected.length > 0 ? ` · ${t('petCount', { n: selected.length, ok: available.size })}` : '',
+            ),
+          ),
+        ),
+        error ? h('div', { className: 'mh-pmeta mh-error', style: { padding: '0 14px 10px' } }, error) : null,
+        notice ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 10px' } }, notice) : null,
+        candidates.length === 0 && kept.length === 0
+          ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 12px' } }, t('petEmpty'))
+          : null,
+        candidates.map((candidate) =>
+          h(
+            'div',
+            { className: 'mh-row', key: candidate.key },
+            h(
+              'div',
+              { className: 'mh-model' },
+              h('div', { className: 'mh-model-name' }, candidate.model),
+              h(
+                'div',
+                { className: 'mh-model-id' },
+                candidate.provider,
+                candidate.latencyMs ? ` · ${candidate.latencyMs}ms` : '',
+              ),
+            ),
+            h('span', { className: 'mh-badge mh-ok' }, t('stateOk')),
+            h(
+              'button',
+              {
+                className: 'mh-switch',
+                role: 'switch',
+                'aria-checked': selected.includes(candidate.key) ? 'true' : 'false',
+                disabled: busy,
+                title: selected.includes(candidate.key) ? t('petOn') : t('petOff'),
+                onClick: () => toggle(candidate.key),
+              },
+              h('span', { className: 'mh-knob' }),
+            ),
+          ),
+        ),
+        kept.map((key) =>
+          h(
+            'div',
+            { className: 'mh-row', key: 'kept:' + key },
+            h(
+              'div',
+              { className: 'mh-model' },
+              h('div', { className: 'mh-model-name' }, key.split('/').slice(1).join('/') || key),
+              h('div', { className: 'mh-model-id' }, key.split('/')[0], ` · ${t('petKept')}`),
+            ),
+            h('span', { className: 'mh-badge mh-warn' }, t('petUnavailable')),
+            h(
+              'button',
+              {
+                className: 'mh-switch',
+                role: 'switch',
+                'aria-checked': 'true',
+                disabled: busy,
+                title: t('petOff'),
+                onClick: () => toggle(key),
+              },
+              h('span', { className: 'mh-knob' }),
+            ),
+          ),
+        ),
       )
     }
 
@@ -492,11 +671,224 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    // [@ 2026-10-22T03:26:00+08:00 | Auto模型按钮,输入框模型区,自动换模型开关 | 项目 | E:/DSH-model-health/client.js#L500-L540 | 关联:index.js#auto-mode,failover.js#setAuto]
+    // 输入框模型选择区里的「自动」开关：开启后该会话由 failover 全权接管路由，
+    // 任何模型故障都自动换下一个可用模型继续跑，用户不需要选具体模型。
+    function AutoModelSwitch(props) {
+      const ownerProps = props ?? {}
+      const t = ownerProps.t ?? ((key) => key)
+      const sessionId =
+        ownerProps.sessionId ??
+        ownerProps.session?.sessionId ??
+        ownerProps.session?.id ??
+        ownerProps.ownerSessionId
+      const [enabled, setEnabled] = useState(false)
+      const [busy, setBusy] = useState(false)
+
+      useEffect(() => {
+        if (!sessionId) return undefined
+        let alive = true
+        request('/auto-mode?sessionId=' + encodeURIComponent(String(sessionId)))
+          .then((payload) => {
+            if (alive) setEnabled(payload?.enabled === true)
+          })
+          .catch(() => {})
+        return () => {
+          alive = false
+        }
+      }, [sessionId])
+
+      const toggle = useCallback(async () => {
+        if (!sessionId || busy) return
+        setBusy(true)
+        try {
+          const payload = await request('/auto-mode', {
+            method: 'POST',
+            body: JSON.stringify({ sessionId: String(sessionId), enabled: !enabled }),
+          })
+          setEnabled(payload?.enabled === true)
+        } catch {
+          // 网络失败时保持原状态，等用户重试
+        } finally {
+          setBusy(false)
+        }
+      }, [sessionId, enabled, busy])
+
+      // [@ 2026-10-24T01:50:00+08:00 | Auto开启锁定模型选择器,关闭才可手选 | 项目 | E:/DSH-model-health/client.js#L520-L580]
+      // 用户明确要求：Auto 开着时不允许手动选模型，只有关掉 Auto 才能选。
+      // 官方选择器不是我们的组件，只能在 DOM 上锁：pointer-events + aria-disabled + title 提示，
+      // 并在捕获阶段拦掉 mousedown/click（键盘/程序触发也一并挡住）。
+      useEffect(() => {
+        const hint = typeof t === 'function' ? t('autoLockHint') : 'Auto 模式已开启'
+        const findTrigger = () =>
+          document.querySelector('.wq12jW_trigger') || document.querySelector('[aria-label^="选择模型"]')
+        const unlock = (trigger) => {
+          if (!trigger) return
+          trigger.removeAttribute('aria-disabled')
+          trigger.removeAttribute('data-mh-locked')
+          if (trigger.dataset.mhTitleSaved) {
+            trigger.setAttribute('title', trigger.dataset.mhTitleSaved)
+            delete trigger.dataset.mhTitleSaved
+          }
+          trigger.style.pointerEvents = ''
+          trigger.style.opacity = ''
+          trigger.style.cursor = ''
+        }
+        const sync = () => {
+          const trigger = findTrigger()
+          if (!trigger) return
+          if (!enabled) {
+            unlock(trigger)
+            return
+          }
+          if (!trigger.dataset.mhTitleSaved) trigger.dataset.mhTitleSaved = trigger.getAttribute('title') || ''
+          trigger.setAttribute('aria-disabled', 'true')
+          trigger.setAttribute('data-mh-locked', '1')
+          trigger.setAttribute('title', hint)
+          trigger.style.pointerEvents = 'none'
+          trigger.style.opacity = '0.55'
+          trigger.style.cursor = 'not-allowed'
+        }
+        const block = (event) => {
+          if (!enabled) return
+          const trigger = findTrigger()
+          if (!trigger) return
+          if (trigger === event.target || trigger.contains(event.target)) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
+        }
+        sync()
+        if (!enabled) return undefined
+        document.addEventListener('mousedown', block, true)
+        document.addEventListener('click', block, true)
+        const timer = setInterval(sync, 1500)
+        return () => {
+          document.removeEventListener('mousedown', block, true)
+          document.removeEventListener('click', block, true)
+          clearInterval(timer)
+          unlock(findTrigger())
+        }
+      }, [enabled])
+
+      if (!sessionId) return null
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'mh-auto-model',
+          'aria-pressed': enabled ? 'true' : 'false',
+          title: enabled ? t('autoOnHint') : t('autoOffHint'),
+          disabled: busy,
+          onClick: toggle,
+        },
+        h('span', { className: 'mh-auto-dot' }),
+        t('autoLabel'),
+      )
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
+        // 自证：client.js 到底有没有跑、Auto 座位到底有没有挂上。
+        // 只写服务端的 beacon 文件，不影响 UI；排障时一眼就能看出来。
+        // 顺手把「自动」按钮所在工具条上的同级控件记下来：
+        // 用来在服务端自证官方模型选择器仍然在、没有被我们接管或隐藏。
+        const describeBar = () => {
+          try {
+            const seat = document.querySelector('.mh-auto-model')
+            if (!seat) return null
+            const seen = new Set()
+            const items = []
+            let node = seat.parentElement
+            // 我们只占一个 slot 容器，真正的输入框工具条在更外层：逐级上溯直到看见别的控件。
+            for (let depth = 0; depth < 4 && node; depth += 1, node = node.parentElement) {
+              for (const el of node.querySelectorAll('button,[role="button"],select,[aria-haspopup]')) {
+                const text = String(el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 40)
+                const label = String(el.getAttribute('aria-label') || el.getAttribute('title') || '')
+                  .trim()
+                  .replace(/\s+/g, ' ')
+                  .slice(0, 40)
+                const key = `${el.tagName}|${el.className}|${text}|${label}`
+                if (seen.has(key)) continue
+                seen.add(key)
+                items.push({ t: text, a: label, c: String(el.className || '').slice(0, 60) })
+              }
+              if (items.length >= 4) break
+            }
+            return items.slice(0, 16)
+          } catch {
+            return null
+          }
+        }
+        // 全页扫一遍可点的控件（不过滤），用来看清输入框周围到底有哪些官方控件。
+        const probeModelPicker = () => {
+          try {
+            const hit = []
+            const seen = new Set()
+            const all = document.querySelectorAll('button,[role="button"],[aria-haspopup],[aria-label],select')
+            for (const el of all) {
+              if (hit.length >= 40) break
+              const raw = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''} ${el.innerText || el.textContent || ''}`
+              const text = raw.replace(/\s+/g, ' ').trim().slice(0, 48)
+              if (!text) continue
+              const key = `${text}|${el.className}`
+              if (seen.has(key)) continue
+              seen.add(key)
+              hit.push({ t: text, c: String(el.className || '').slice(0, 40) })
+            }
+            return hit
+          } catch {
+            return null
+          }
+        }
+        // 当前画面的一小段文字，用来判断 beacon 采集时到底停在哪个界面
+        const screenText = () => {
+          try {
+            return String(document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 240)
+          } catch {
+            return null
+          }
+        }
+        const reportSeat = (phase) => {
+          let seat = 'unknown'
+          let dom = false
+          let error = null
+          try {
+            seat = window.__MODEL_HEALTH_AUTO_SEAT__ ?? 'unset'
+          } catch (e) {
+            error = String(e && e.message)
+          }
+          try {
+            dom = Boolean(document.querySelector('.mh-auto-model'))
+          } catch {}
+          try {
+            fetch(API + '/client-loaded', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                phase,
+                seat,
+                dom,
+                error,
+                slot: (() => {
+                  try {
+                    return window.__MODEL_HEALTH_AUTO_SEAT_SLOT__ ?? null
+                  } catch {
+                    return null
+                  }
+                })(),
+                bar: describeBar(),
+                probe: probeModelPicker(),
+                screen: screenText(),
+              }),
+            }).catch(() => {})
+          } catch {}
+        }
         try {
-          fetch(API + '/client-loaded', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(() => {})
+          reportSeat('mount')
+          setTimeout(() => reportSeat('t3'), 3000)
+          setTimeout(() => reportSeat('t12'), 12000)
         } catch {}
 
         ctx.effect(() => {
@@ -516,6 +908,24 @@ window.__ModuleLoader__.load({
             }
           }
         }, 'model-health: dictionaries')
+
+        // 「自动」按钮挂在输入框模型区，那里不在设置页的 Panel 里，
+        // 所以样式必须注入到 document 而不是靠 Panel 内联渲染。
+        ctx.effect(() => {
+          try {
+            const el = document.createElement('style')
+            el.setAttribute('data-dsh-model-health', 'global')
+            el.textContent = CSS
+            document.head.appendChild(el)
+            return () => {
+              try {
+                el.remove()
+              } catch {}
+            }
+          } catch {
+            return () => {}
+          }
+        }, 'model-health: global styles')
         const serviceT = ctx.locale.bind(NS)
         const format = (text, params) =>
           params === undefined
@@ -562,6 +972,58 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('conversation.composer.dock', () =>
           ctx.slots.register({ name: 'conversation.composer.dock', id: 'model-health-auto', order: 999 }, () => h(AutoProbe)),
         )
+
+        // 「自动」按钮的落点：**绝不能**用 conversation.input.model。
+        // 那是官方模型选择器的专属槽位，单例渲染 —— 我们一占上去，官方选择器就被挤没了，
+        // 用户会发现输入框里只剩「自动」、再也选不了模型（实测确认过 DOM：
+        // <div data-slot="conversation.input.model"><button class="mh-auto-model">自动</button></div>）。
+        // 也不能挤在它旁边：放在右侧尾部会把模型名挤成纯图标（模型名比我们的标签重要）。
+        // 所以挂到左侧模式区（GenUI / 专家那一排）—— 「自动」本来就是个模式开关。
+        ctx.effect(() => {
+          const disposes = []
+          let placed = null
+          for (const name of ['conversation.input.left', 'conversation.input.right']) {
+            try {
+              const dispose = ctx.slots.inject(name, () => {
+                try {
+                  return ctx.slots.register(
+                    {
+                      name,
+                      id: 'model-health-auto-model',
+                      order: 900,
+                      locale: NS,
+                      inject: (sessionId) => ({ sessionId }),
+                    },
+                    (ownerProps = {}) => h(AutoModelSwitch, { ...ownerProps, t }),
+                  )
+                } catch (error) {
+                  try {
+                    window.__MODEL_HEALTH_AUTO_SEAT_ERROR__ = String(error && error.message)
+                  } catch {}
+                  return undefined
+                }
+              })
+              disposes.push(dispose)
+              placed = name
+              break
+            } catch (error) {
+              try {
+                window.__MODEL_HEALTH_AUTO_SEAT_ERROR__ = String(error && error.message)
+              } catch {}
+            }
+          }
+          try {
+            window.__MODEL_HEALTH_AUTO_SEAT__ = placed ? 'ok' : 'rejected'
+            window.__MODEL_HEALTH_AUTO_SEAT_SLOT__ = placed
+          } catch {}
+          return () => {
+            for (const dispose of disposes) {
+              try {
+                dispose()
+              } catch {}
+            }
+          }
+        }, 'model-health: auto model seat')
       },
     }
   },
