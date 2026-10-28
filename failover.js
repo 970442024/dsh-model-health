@@ -1133,6 +1133,10 @@ export function createFailover(ctx, deps = {}) {
     // 池子里挑不出候选（全都冷却/池为空）时原样放行——fail-open，绝不把桌宠的会话卡死。
     const petPool = petScopeOf(agent)
     markPetSession(sessionId, petPool !== undefined)
+    // 桌宠工作区的会话强制进 Auto：模型由「模型健康 → 桌宠模型」里打开的池子接管，
+    // 输入框里的「自动」按钮显示为开、官方模型选择器自动被锁（client.js 的 autoLockHint 那条规则）。
+    // 用户要关的话就关池子里的开关，而不是关 Auto —— 否则桌宠会话会退回到「跑池外模型」。
+    if (petPool !== undefined && !isAuto(sessionId)) setAuto(sessionId, true)
     if (petPool !== undefined && !petPool.has(resolved.provider + '/' + resolved.model)) {
       const inside = await pick(resolved, { includeCurrent: true, petPool })
       if (inside) {
@@ -1223,7 +1227,7 @@ export function createFailover(ctx, deps = {}) {
       if (fresh && sameRoute(resolved, fresh)) return ret(resolved)
       // 用户手选过（已确证的那条）、且会话仍指向它：Auto 不抢。这就是「手动优先，自动兜底」。
       if (state?.userRoute && sameRoute(resolved, state.userRoute)) return ret(resolved)
-      const best = await pick(resolved, { includeCurrent: true })
+      const best = await pick(resolved, { includeCurrent: true, petPool })
       if (best) {
         const effort = await alignEffort(resolved, best)
         const state = autoEntry
@@ -1262,7 +1266,7 @@ export function createFailover(ctx, deps = {}) {
     const preemptAllowed = cfg.preemptOnFirstRequest === true || lastEffective !== undefined || routeKnownBad
     const coolingNow = cooling(`${resolved.provider}${SEP}${resolved.model}`)
     if (preemptAllowed && (coolingNow || routeKnownBad) && budgetLeft(sessionId, turn, auto)) {
-      const pick_ = await pick(resolved)
+      const pick_ = await pick(resolved, { petPool })
       if (pick_) {
         spend(sessionId, turn)
         const effort = await alignEffort(resolved, pick_)
