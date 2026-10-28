@@ -24,7 +24,9 @@ window.__ModuleLoader__.load({
         petTitle: '桌宠模型',
         petSubtitle: '桌宠工作区里的对话和轮末判断都跑在这几个模型上，和上面的主工作区池分开',
         petCount: '已选 {n} 个 · 当前可用 {ok} 个',
-        petEmpty: '还没有检测通过的模型：先点上方「一键检测」，通过的模型才会出现在这里',
+        petRule:
+          '检测通过的模型会自动出现在这里；开关默认关闭，打开才会进池；下次检测不连通的会自动移出',
+        petEmpty: '还没有检测通过的模型：先点上方「一键检测」，通过的模型会自动出现在这里',
         petSaved: '已保存：桌宠池 {n} 个模型',
         petOn: '已在这个池子里，点一下移出',
         petOff: '点一下加进桌宠池',
@@ -81,7 +83,9 @@ window.__ModuleLoader__.load({
         petTitle: 'Pet models',
         petSubtitle: 'Talks and end-of-turn reviews inside the pet workspace run on these models, separate from the main pool above',
         petCount: '{n} selected · {ok} available now',
-        petEmpty: 'No model has passed a test yet: run “Test all” above first, passing models show up here',
+        petRule:
+          'Models that pass a test show up here automatically; switches start off — turn one on to put it in the pool. Models that fail the next test are removed.',
+        petEmpty: 'No model has passed a test yet: run “Test all” above, passing models show up here automatically',
         petSaved: 'Saved: {n} models in the pet pool',
         petOn: 'In the pool — click to remove',
         petOff: 'Click to add to the pet pool',
@@ -152,6 +156,9 @@ window.__ModuleLoader__.load({
 .mh-btn-primary:hover:not(:disabled) { background: var(--dsw-static-deepseek-600, #3f5ae0); }
 .mh-btn-sm { height:26px; padding:0 10px; font-size:11px; }
 .mh-card { border:1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); border-radius:13px; overflow:hidden; }
+/* 桌宠模型区上移到页面顶部后，检测通过的模型可能有几十个（实测 57），必须限高内滚，
+   否则厂商清单会被整个顶出屏幕。这里是普通块级滚动容器，不参与 .mh-root 的 flex 分配。 */
+.mh-pet-rows { max-height:320px; overflow-y:auto; }
 .mh-card-head { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 14px;
   background: var(--dsw-alias-bg-layer-2); border-bottom:1px solid var(--dsw-alias-border-l1); flex-wrap:wrap; }
 .mh-provider { font-size:13px; font-weight:600; }
@@ -432,6 +439,9 @@ window.__ModuleLoader__.load({
         ),
         error ? h('div', { className: 'mh-notice mh-error' }, t('loadFailed', { message: error })) : null,
         notice ? h('div', { className: 'mh-notice' }, notice) : null,
+        // [@ 2026-10-28T23:58:00+08:00 | 桌宠区上移,一键检测下方,检测驱动自动入区 | 项目 | E:/DSH-model-health/client.js#L427-L432]
+        // 顺序按用户要求：紧接标题/一键检测，先看桌宠池，再看厂商清单。
+        h(PetPool, { key: 'pet-pool', t }),
         h(
           'div',
           { className: 'mh-card', key: 'add-note' },
@@ -518,7 +528,6 @@ window.__ModuleLoader__.load({
             ),
           )
         }),
-        h(PetPool, { key: 'pet-pool', t }),
       )
     }
 
@@ -592,68 +601,73 @@ window.__ModuleLoader__.load({
               t('petSubtitle'),
               selected.length > 0 ? ` · ${t('petCount', { n: selected.length, ok: available.size })}` : '',
             ),
+            h('div', { className: 'mh-pmeta' }, t('petRule')),
           ),
         ),
         error ? h('div', { className: 'mh-pmeta mh-error', style: { padding: '0 14px 10px' } }, error) : null,
         notice ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 10px' } }, notice) : null,
         candidates.length === 0 && kept.length === 0
           ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 12px' } }, t('petEmpty'))
-          : null,
-        candidates.map((candidate) =>
-          h(
-            'div',
-            { className: 'mh-row', key: candidate.key },
+          : // 检测通过的模型可能几十个（实测 57 个），不限高会把下面的厂商清单整个顶出屏幕
             h(
               'div',
-              { className: 'mh-model' },
-              h('div', { className: 'mh-model-name' }, candidate.model),
-              h(
-                'div',
-                { className: 'mh-model-id' },
-                candidate.provider,
-                candidate.latencyMs ? ` · ${candidate.latencyMs}ms` : '',
+              { className: 'mh-pet-rows' },
+              candidates.map((candidate) =>
+                h(
+                  'div',
+                  { className: 'mh-row', key: candidate.key },
+                  h(
+                    'div',
+                    { className: 'mh-model' },
+                    h('div', { className: 'mh-model-name' }, candidate.model),
+                    h(
+                      'div',
+                      { className: 'mh-model-id' },
+                      candidate.provider,
+                      candidate.latencyMs ? ` · ${candidate.latencyMs}ms` : '',
+                    ),
+                  ),
+                  h('span', { className: 'mh-badge mh-ok' }, t('stateOk')),
+                  h(
+                    'button',
+                    {
+                      className: 'mh-switch',
+                      role: 'switch',
+                      'aria-checked': selected.includes(candidate.key) ? 'true' : 'false',
+                      disabled: busy,
+                      title: selected.includes(candidate.key) ? t('petOn') : t('petOff'),
+                      onClick: () => toggle(candidate.key),
+                    },
+                    h('span', { className: 'mh-knob' }),
+                  ),
+                ),
+              ),
+              kept.map((key) =>
+                h(
+                  'div',
+                  { className: 'mh-row', key: 'kept:' + key },
+                  h(
+                    'div',
+                    { className: 'mh-model' },
+                    h('div', { className: 'mh-model-name' }, key.split('/').slice(1).join('/') || key),
+                    h('div', { className: 'mh-model-id' }, key.split('/')[0], ` · ${t('petKept')}`),
+                  ),
+                  h('span', { className: 'mh-badge mh-warn' }, t('petUnavailable')),
+                  h(
+                    'button',
+                    {
+                      className: 'mh-switch',
+                      role: 'switch',
+                      'aria-checked': 'true',
+                      disabled: busy,
+                      title: t('petOff'),
+                      onClick: () => toggle(key),
+                    },
+                    h('span', { className: 'mh-knob' }),
+                  ),
+                ),
               ),
             ),
-            h('span', { className: 'mh-badge mh-ok' }, t('stateOk')),
-            h(
-              'button',
-              {
-                className: 'mh-switch',
-                role: 'switch',
-                'aria-checked': selected.includes(candidate.key) ? 'true' : 'false',
-                disabled: busy,
-                title: selected.includes(candidate.key) ? t('petOn') : t('petOff'),
-                onClick: () => toggle(candidate.key),
-              },
-              h('span', { className: 'mh-knob' }),
-            ),
-          ),
-        ),
-        kept.map((key) =>
-          h(
-            'div',
-            { className: 'mh-row', key: 'kept:' + key },
-            h(
-              'div',
-              { className: 'mh-model' },
-              h('div', { className: 'mh-model-name' }, key.split('/').slice(1).join('/') || key),
-              h('div', { className: 'mh-model-id' }, key.split('/')[0], ` · ${t('petKept')}`),
-            ),
-            h('span', { className: 'mh-badge mh-warn' }, t('petUnavailable')),
-            h(
-              'button',
-              {
-                className: 'mh-switch',
-                role: 'switch',
-                'aria-checked': 'true',
-                disabled: busy,
-                title: t('petOff'),
-                onClick: () => toggle(key),
-              },
-              h('span', { className: 'mh-knob' }),
-            ),
-          ),
-        ),
       )
     }
 
