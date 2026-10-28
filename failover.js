@@ -1,0 +1,2165 @@
+import { appendFile, mkdir } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+
+// [@ 2026-10-22T02:42:00+08:00 | 模型故障自动切换,failover,agent/request-error,冷却熔断 | 项目 | E:/DSH-model-health/failover.js#L1-L480 | 关联:E:/DSH-model-health/index.js#L55,ex-_deepseek-ai_dsh-agent-loop_lib_index.js#L1136-L1146,ex-_deepseek-ai_dsh-llm-retry_lib_index.js#L151-L184]
+// 模型故障自动切换（failover）。
+//
+// 依赖的两个官方扩展点（均在 @deepseek-ai/dsh-agent-loop 里）：
+//   1. `agent/request-error`（waterfall）—— 每个请求失败后调用，返回值 `{kind:'retry'}` 让循环 continue；
+//      `continue` 回到 while 顶部会重新执行 prepareRequest，因此下一轮会用新模型。
+//   2. `agent/request`（waterfall）—— 每轮请求前调用，返回值就是本次请求的 provider/model 配置。
+//
+// 关键约束：`@deepseek-ai/dsh-agent` 的 installModelSelection 会在 `agent/request` 里用
+// 会话「当前选择」无条件覆盖 provider/model。本插件的 handler 注册更早（外层），
+// 在 `await next()` 之后改写返回值，因此可以最后生效，且不修改用户的会话选择记录。
+//
+// 不触碰：厂商文件、会话日志、用户模型选择、llm-retry 的重试策略。
+// 只做两件事：给失败模型打冷却、把下一轮请求路由到健康候选。
+
+const SEP = '\u0000'
+
+// 应该换模型的失败类别。刻意排除 ABORTED（用户主动中断）、INVALID_REQUEST（请求本身有问题）、
+// NO_ADAPTER（配置问题）—— 换模型解决不了，只会掩盖真实故障。
+const BASE_CODES = [
+  'RATE_LIMIT', // 429 限流
+  'QUOTA', // 余额/额度耗尽
+  'ACCOUNT_QUOTA', // 账号级额度耗尽
+  'TIMEOUT', // 流空闲超时（默认 300s）
+  'SERVER', // 5xx / api_error / overloaded_error
+  'TRANSPORT', // fetch/网络层失败
+  'MALFORMED_RESPONSE', // 上游 SSE/JSON 坏了
+  'INVALID_RESPONSE',
+  'EMPTY_RESPONSE', // 正常结束但零内容
+  // 窗口装不下：换大窗口模型是唯一有效手段（同模型重试 100 次窗口也不会变大）。
+  // 2026-10-22 实测事故：502 preflight_compress_failed（context ~367k > window 262k）被挡在
+  // OPTIONAL_CODES 里默认不切换，任务直接停摆。
+  'CONTEXT_WINDOW_EXCEEDED',
+  // 地区封锁：403「This model is not available in your country」（2026-10-25 实测
+  // our-free-model-region/beam-free）。这是**通道属性**，不是模型瞬时故障 —— 同模型
+  // 重试、同通道换模型都无效，必须整条通道退出候选。
+  'REGION_BLOCKED',
+  // 候选/通道本身不可调用：探测通过、真调不通。
+  // 2026-10-23 真流量实测两类：
+  //   qodercn 某模型 → `provider_error` / `model_error`
+  //   buddy 某模型   → `Illegal API invocation from an unapproved channel`
+  // 这不是「用户的请求有问题」，换模型完全有效；当成不可切换就是「切了个空」。
+  'UNUSABLE',
+]
+
+// 只有显式开启才纳入：凭证类（同厂商内换模型没用（共享凭证），跨厂商才有意义）
+const OPTIONAL_CODES = ['AUTH', 'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL']
+// CONTEXT_WINDOW_EXCEEDED 曾经和凭证类一起放在 OPTIONAL_CODES 里（默认不切换）——
+// 这是错的：凭证失效换同厂商没用，但**窗口装不下换大窗口模型完全有用**（2026-10-22 实测事故）。
+// 它现在属于 BASE_CODES；这里只放「跨厂商才有意义」的凭证类。
+const KNOWN_CODES = new Set([...BASE_CODES, ...OPTIONAL_CODES, 'UNKNOWN', 'ABORTED', 'INVALID_REQUEST'])
+
+// 宿主给的原始码是否本来就认识 —— 用来把「认得出来」和「真认不出来」分开。
+// 注意必须排除 UNKNOWN：它字面上在码表里，但语义就是「宿主也不知道这是什么」，
+// 拿它当「认识」会让真正的未识别故障从 unclassified 里消失。
+const RAW_KNOWN = (raw) => (raw !== 'UNKNOWN' && KNOWN_CODES.has(raw)) || /^HTTP_\d+$/.test(raw)
+
+// 宿主/适配器自造的码 → 我们的标准码。
+// 2026-10-23 实测：`upstream stream ended before a completion event` 的码是 **UPSTREAM**，
+// 既不在码表里、文案也没被任何正则命中 ⇒ 被静默丢弃，任务停摆却不切模型。
+const CODE_ALIASES = {
+  UPSTREAM: 'TRANSPORT',
+  STREAM_ERROR: 'TRANSPORT',
+  NETWORK: 'TRANSPORT',
+  NETWORK_ERROR: 'TRANSPORT',
+  STREAM_INCOMPLETE: 'TRANSPORT',
+  INCOMPLETE_STREAM: 'TRANSPORT',
+}
+
+// 凭证类错误：同一厂商内换模型没用（共用一套 key/账号），必须出到别的厂商才算真换了。
+// 否则会在同厂商里反复空切，把切换预算白白烧掉。
+const CREDENTIAL_CODES = new Set(['AUTH', 'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL'])
+
+// 「候选自己坏了」的文案特征。用途是把这类失败从 INVALID_REQUEST 里摘出来 ——
+// INVALID_REQUEST 默认不切换（请求本身有问题，换模型只会掩盖真实故障），
+// 但上面这两类显然是**候选侧**的问题，不切就是让任务白死一次。
+// 刻意收窄：只匹配明确指「模型/通道不可用」的措辞，不碰 generic 的 400。
+const CANDIDATE_DEFECT_TEXT =
+  /unapproved[ _-]?channel|illegal api (invocation|call)|model[ _-]?error|provider[ _-]?error|model[ _-]?not[ _-]?(found|exist|available)|no such model|unsupported model|model[ _-]?is[ _-]?not[ _-]?supported/i
+
+// auto-review 的审查提示词（REVIEW_POLICY）是它唯一的稳定标记：
+// 审查请求没有 sessionId、没有 purpose，只带 provider/model/system/messages/temperature。
+const REVIEW_SYSTEM_MARK = 'REVIEW_POLICY'
+// 请求级防重入标记：我们可能被多层包装（别的插件在外面又包一层，插件热重载后再叠一层），
+// 只靠「函数上有没有 marker」挡不住。带这个 symbol 的审查请求，任何一层都直接透传，
+// 保证「一次审查只走一层 reviewStream」，重试次数不会按 2^层数 爆炸。
+const REVIEW_HANDLED = Symbol.for('dsh.model-health.review-handled')
+
+// 临时诊断：审查期间 caller signal 被谁 abort —— 只追加到本地文件，不影响请求。
+const DIAG_PATH = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'model-health', 'diag.jsonl')
+let diagWrites = 0
+function diagLog(kind, detail) {
+  if (diagWrites > 500) return               // 防止写爆磁盘
+  diagWrites += 1
+  const line = JSON.stringify({ at: Date.now(), kind, ...detail }) + '\n'
+  mkdir(dirname(DIAG_PATH), { recursive: true })
+    .then(() => appendFile(DIAG_PATH, line, 'utf8'))
+    .catch(() => {})
+}
+
+// 「候选/通道本身坏了」的证据判据。
+// 与 classify() 的区别：classify 决定「切不切」，这里只决定「记不记账」。
+// qoder 的 112/model_error 宿主给的是 SERVER 码，但它不是瞬时 5xx —— 文案里带状态码的
+// 一律当瞬时故障放过，避免把一次 503 抖动写成「模型永久不可用」。
+const TRANSIENT_STATUS = /\b(429|5\d\d)\b/
+function defectEvidence(text) {
+  const value = String(text ?? '')
+  if (!value || TRANSIENT_STATUS.test(value)) return false
+  return CANDIDATE_DEFECT_TEXT.test(value)
+}
+
+const DEFAULTS = {
+  // 用户 2026-10-23 明确决策：**所有错误都要尝试换模型**，确保任务能继续执行，
+  // 不再按「这个错换模型有没有用」做保守筛选。代价与边界见 README §4.1b：
+  //   - 有些错误换了也没用（请求本身有问题、死上下文），切了只是把「失败」变慢；
+  //   - 每轮仍受 maxSwitchesPerTurn 约束，不会被这一个开关放大成切换风暴。
+  // 置为 false 可退回旧的保守策略（按 codes 白名单判定）。
+  routeAllErrors: true,
+  // 唯一的默认例外：用户主动按停（ABORTED）。切模型等于无视用户的停止指令 ——
+  // 这不是技术判断，是不该替用户改主意。确实要「停也别停」时显式打开。
+  routeAborted: false,
+  enabled: true,
+  codes: BASE_CODES,
+  // 跨厂商：同厂商优先，同厂商没有健康候选时才出到别的厂商。
+  // 用户明确要求放开（2026-10-22），代价是数据可能发到另一家、计费口径变化。
+  allowCrossProvider: true,
+  maxSwitchesPerTurn: 3,
+  // 同一个厂商在一轮里连续失败到第几次，就判定为「厂商级故障」并强制跨厂商换。
+  // 为什么需要：整个 provider 的网关不可达时，同厂商内的模型共用同一个 baseURL，
+  // 换模型只是把同一堵墙撞 N 次，最后耗尽预算放弃 —— 用户看到的是「切了但没完成」。
+  // 2026-10-23 真流量实测确认（modelscope 网关不可达，切 3 次全失败）。
+  providerFailThreshold: 2,
+  // Auto 模式（用户在输入框选「自动」）下更激进：每轮允许更多次降级，
+  // 因为这时「把任务跑完」的优先级高于「别频繁换模型」。
+  autoMaxSwitchesPerTurn: 6,
+  cooldownMs: 120_000, // 限流/超时等一般故障的冷却
+  quotaCooldownMs: 900_000, // 额度耗尽的冷却（额度不会几十秒就回来）
+  // 非 agent 调用（上下文压缩、自动审查）的换模型重试次数。
+  // 这两条路径没有 agent 的重试预算，给 1 次就能救回大部分场景；0 = 不接管。
+  maxStreamRetries: 1,
+  maxPrepareRetries: 1,
+  // 自动审查（Auto 权限预设）的专用保护。审查请求用的就是当前会话模型，
+  // 而审查模型**不会**跟着会话模型切换 —— 会话模型是个弱模型/坏模型时，
+  // 每个工具调用都会因为「审查失败」被拒，等于所有工具全废（用户报的第一个问题）。
+  // 开启后：审查请求失败照常换模型重试；审查返回的 JSON 不合协议也换一个模型再要一次；
+  // 已知解析失败的模型在 reviewParseCooldownMs 内不再用于审查。
+  reviewGuard: true,
+  maxReviewRetries: 1,
+  reviewParseCooldownMs: 10 * 60_000,
+  // 审查必须"快"：它是每个工具调用前面的同步闸门，一次审查慢 = 工具调用就慢。
+  // 实测（2026-10-24）审查模型挂住时单次工具调用被拖到 136s。这里给每次尝试和整体都设上限。
+  reviewAttemptTimeoutMs: 6000,
+  reviewTotalBudgetMs: 10000,
+  // 审查输出只需要一个 JSON 对象；给大额度只会让它更慢
+  reviewMaxTokens: 256,
+  // AUTH / MISSING_CREDENTIAL / INVALID_CREDENTIAL / CONTEXT_WINDOW_EXCEEDED 这几类
+  // 只有显式开启才纳入：同厂商内换模型救不了凭证问题，跨厂商才有意义。
+  includeAuthAcrossProvider: false,
+  prefer: [], // 模型 id 正则，命中优先
+  exclude: [], // 模型 id 正则，永不使用
+  recentLimit: 60,
+  // pins 只用于「同一 turn 内维持备用模型」，会话结束后不再需要；
+  // 长时间运行会累积，超过上限从最旧的开始丢（Map 保持插入顺序）。
+  maxPins: 500,
+  // 会话的第一次请求是否允许「提前抢占」。
+  // 默认不抢占：新开会话里用户刚选好的模型，第一发就被换成别的会让人以为选错了；
+  // 而且跨会话的旧冷却可能已经过时 —— 让它真跑一次，失败了 agent/request-error
+  // 会当场接手，比拿一条旧冷却去猜准得多。
+  preemptOnFirstRequest: false,
+}
+
+function compile(list) {
+  return (Array.isArray(list) ? list : []).map((item) => new RegExp(String(item), 'i'))
+}
+
+function keyOf(route) {
+  return `${route.provider}${SEP}${route.model}`
+}
+
+function describe(route) {
+  return `${route.provider}/${route.model}`
+}
+
+/**
+ * 创建一个 failover 运行时。
+ * @param ctx 插件上下文（已 inject llm）
+ * @param deps 宿主提供的只读依赖：settings/state/healthOf/catalogOf/logger
+ * @returns 状态查询、运行时开关、处置函数
+ */
+export function createFailover(ctx, deps = {}) {
+  const { settings = {}, catalogOf, logger, reportRealFailure } = deps
+  // state 在 index.js 的 ensureLoaded() 里会被整体替换（读盘后重新赋值），
+  // 因此这里必须每次现取，不能解构出一次性的引用。
+  const currentState = () => (typeof deps.state === 'function' ? deps.state() : deps.state)
+  const cfg = { ...DEFAULTS, ...(settings.failover ?? {}) }
+  let preferRe = compile(cfg.prefer)
+  let excludeRe = compile(cfg.exclude)
+
+  const cooldowns = new Map() // key -> { until, code, count, model }
+  // 地区封锁的厂商（进程级永不过期）：403「not available in your country」是**通道属性**，
+  // 不是模型瞬时故障，也不会自己好 —— 换模型、等冷却都无效，只能整条通道退出候选。
+  // 只在内存里，重启后重新学一次（避免把一次偶发 403 永久写死进配置）。
+  const regionBlocked = new Set()
+  const pins = new Map() // sessionId -> { turn, provider, model, origin, switches, sticky }
+  // providerId -> { count, at }：厂商级故障判定。
+  // 同一厂商的模型共用 baseURL / 网关 / 凭证，所以「同一厂商连续失败」比「同一模型连续失败」
+  // 更能说明是整条链路挂了 —— 此时继续在同厂商内换模型只是把同一堵墙撞 N 次。
+  // 用 90s 时间窗自动衰减，避免一次凌晨故障永久污染晚间的选择。
+  const providerFails = new Map()
+  const PROVIDER_FAIL_WINDOW_MS = 90_000
+  // 用户手动选模型的记录（sessionId -> { turn, provider, model }）：
+  // 只用来「放行一次」—— 用户刚选的那一轮不抢占、不改写，坏了下轮再接管。
+  const userPicks = new Map()
+  // 我们上一次实际放行的 route（sessionId -> { provider, model }）。
+  // 用来识别「这次请求的模型和上次不一样，但不是我们换的」⇒ 是用户手动选的。
+  const lastRoutes = new Map()
+  // 阈值归一：settings 里可能被写成 1，那等于「第一个失败就跨厂商」，
+  // 会把偶发限流误判成网关故障。下限固定 2，初始化与运行时读的是同一个数。
+  const providerThresholdOf = () => Math.max(2, Math.floor(Number(cfg.providerFailThreshold) || 2))
+  const turnSwitches = new Map() // `${sessionId}\0${turn}` -> count
+  // Auto 模式：用户在输入框里选了「自动」，该会话从此不再依赖某一个具体模型。
+  // applied 记录我们最后一次真正落地的 route，用来识别「用户又手动选了别的模型」。
+  const autoMode = new Map() // sessionId -> { since, applied }
+  let hydrated = false
+  const stats = {
+    // observed = requests + errorHook（历史字段，保持兼容）。
+    // 排障要看请求与失败分开的两个计数器：只有 requests 涨而 errorHook 一直 0，
+    // 才能判定「失败钩子没接上」；以前两者混在一个数里，导致这个结论永远推不出来。
+    observed: 0,
+    requests: 0, // agent/request 进入次数
+    errorHook: 0, // agent/request-error 进入次数（0 = 钩子没接上）
+    errorCodes: {}, // 宿主原始失败码 -> 次数（含未归一的自造码）
+    triggered: 0,
+    switched: 0,
+    gaveUp: 0,
+    preempted: 0, // 请求前就避开冷却模型的次数
+    autoPicks: 0, // Auto 模式主动挑模型的次数
+    userPicks: 0, // 检测到用户手动换模型、并让路放行的次数
+    unclassified: 0, // 宿主只给了 UNKNOWN、文案也没能归类的失败次数（排障用，不算我们的战绩）
+    infra: 0, // 宿主上下文已销毁（inactive context）的次数：认得出来但换模型无效，不路由
+    unusable: 0, // 候选/通道本身不可调用的次数（探测 ok 但真调不通，换模型有效）
+    providerEscalations: 0, // 判定为厂商级故障、强制跨厂商的次数（同厂商内切换已被证伪）
+    autoExits: 0, // 历史字段：旧版「手动改模型就退出 Auto」，现已不退出，恒为 0
+    autoUserOverrides: 0, // Auto 开着时用户手动选模型的次数（作为首选，不退出 Auto）
+    autoInherited: 0, // 子代理继承父会话 Auto 的次数
+    streamRetries: 0, // llm.stream 层（压缩/审查等非 agent 调用）换模型重试的次数
+    prepareRetries: 0, // llm.prepareCall 层（准备阶段就失败）换模型重试的次数
+    reviewRetries: 0, // 审查请求换模型重试的次数（含「返回不是协议 JSON」）
+    reviewParseFailures: 0, // 审查返回无法解析成协议 JSON 的次数（弱模型的典型故障）
+    reviewTimeouts: 0, // 审查单次尝试超时（被判定为"太慢"，直接换下一个）
+    reviewCircuitSkipped: 0, // 熔断期间直接拒绝、没有再打模型的次数
+    appliedByController: 0, // 通过 sessionController 正式落地的次数（首选路径）
+    appliedByWaterfall: 0, // 只能在 agent/request 里兜底的次数（降级路径）
+    startedAt: Date.now(),
+    recent: [],
+  }
+
+  function persist() {
+    try {
+      const snapshot = {}
+      for (const [sessionId, value] of autoMode) {
+        // 子代理的条目是运行期派生出来的（inheritedFrom），会话结束后不会复活，
+        // 写进 state.json 只会攒垃圾。
+        if (value?.inheritedFrom) continue
+        snapshot[sessionId] = { since: value.since }
+      }
+      const current = currentState()
+      if (current) current.autoMode = snapshot
+      const result = deps.persist?.()
+      if (result && typeof result.catch === 'function') result.catch(() => {})
+    } catch (error) {
+      logger?.warn?.(`[model-health] failover: Auto 模式状态未能持久化: ${error?.message ?? error}`)
+    }
+  }
+
+  // state 是异步读盘的（index.js 里 ensureLoaded 可能晚于本插件激活），所以惰性补一次。
+  function hydrate() {
+    if (hydrated) return
+    hydrated = true
+    const saved = currentState()?.autoMode
+    if (!saved || typeof saved !== 'object') return
+    for (const [sessionId, value] of Object.entries(saved)) {
+      if (!sessionId) continue
+      autoMode.set(sessionId, { since: Number(value?.since) || Date.now(), applied: undefined })
+    }
+    if (autoMode.size > 0) logger?.info?.(`[model-health] failover: 恢复 ${autoMode.size} 个会话的 Auto 模式`)
+  }
+
+  function isAuto(sessionId) {
+    hydrate()
+    return autoMode.has(sessionId)
+  }
+
+  function agentsRegistry() {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents
+    } catch {
+      return undefined
+    }
+  }
+
+  // 子代理的会话元数据里带着 parentSession（dsh-subagent 的 childSessionMeta 写入），
+  // 这是唯一公开可读的父子线索 —— AgentRegistry 只提供 isOwnedBy(child, owner) 这个单向判断。
+  function parentSessionOf(agent) {
+    try {
+      const id = agent?.session?.header?.parentSession
+      return typeof id === 'string' && id.length > 0 ? id : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  // 沿父链向上找，直到命中一个真正开了 Auto 的会话（最多 8 层，防环）。
+  function inheritedAutoRoot(agent) {
+    const registry = agentsRegistry()
+    let current = agent
+    const seen = new Set()
+    for (let depth = 0; depth < 8; depth += 1) {
+      const parentId = parentSessionOf(current)
+      if (!parentId || seen.has(parentId)) return undefined
+      seen.add(parentId)
+      if (autoMode.has(parentId)) return parentId
+      current = registry?.get?.(parentId)
+      if (!current) return undefined
+    }
+    return undefined
+  }
+
+  // 取该会话的 Auto 条目：自己开的直接用；子代理则继承父链上的 Auto。
+  // 继承时给子代理建一条自己的记录（applied/origin 独立），避免父子互相覆盖。
+  function autoEntryFor(sessionId, agent) {
+    if (!sessionId) return undefined
+    hydrate()
+    const direct = autoMode.get(sessionId)
+    if (direct) return direct
+    if (!agent) return undefined
+    const root = inheritedAutoRoot(agent)
+    if (!root) return undefined
+    const entry = { since: Date.now(), applied: undefined, origin: undefined, inheritedFrom: root }
+    autoMode.set(sessionId, entry)
+    stats.autoInherited += 1
+    logger?.info?.(`[model-health] failover: 子代理 ${sessionId} 继承会话 ${root} 的 Auto 模式`)
+    return entry
+  }
+
+  function setAuto(sessionId, enabled) {
+    hydrate()
+    if (!sessionId) return { enabled: false }
+    if (enabled) {
+      if (!autoMode.has(sessionId)) {
+        autoMode.set(sessionId, { since: Date.now(), applied: undefined })
+        pins.delete(sessionId) // 让下一次请求重新挑最优模型
+        persist()
+        logger?.info?.(`[model-health] failover: 会话 ${sessionId} 进入 Auto 模式`)
+      }
+      return { enabled: true, since: autoMode.get(sessionId).since }
+    }
+    if (autoMode.delete(sessionId)) {
+      pins.delete(sessionId) // 退出后回到用户自己的选择
+      userPicks.delete(sessionId)
+      lastRoutes.delete(sessionId)
+      // 连带清掉继承自它的子代理条目，否则它们会一直按 Auto 的激进策略跑
+      for (const [id, value] of [...autoMode.entries()]) {
+        if (value?.inheritedFrom !== sessionId) continue
+        autoMode.delete(id)
+        pins.delete(id)
+        userPicks.delete(id)
+        lastRoutes.delete(id)
+      }
+      persist()
+      logger?.info?.(`[model-health] failover: 会话 ${sessionId} 退出 Auto 模式`)
+    }
+    return { enabled: false }
+  }
+
+  function note(entry) {
+    const row = { at: Date.now(), ...entry }
+    stats.recent.unshift(row)
+    if (stats.recent.length > cfg.recentLimit) stats.recent.length = cfg.recentLimit
+    return row
+  }
+
+  function codeSet() {
+    const set = new Set(cfg.enabled === false ? [] : cfg.codes)
+    if (cfg.includeAuthAcrossProvider && cfg.allowCrossProvider) for (const code of OPTIONAL_CODES) set.add(code)
+    return set
+  }
+
+  // 5xx 的具体状态码形如 HTTP_502，按前缀判定。
+  // Auto 模式下放宽为「除了用户主动中断，任何失败都换」—— 用户选 Auto 的语义就是
+  // 「我不关心是哪个模型，只要任务别断」。
+  function routeable(code, auto = false) {
+    // ABORTED = 用户主动按停。默认不切：这不是「能不能救」的问题，是不该替用户改主意。
+    if (code === 'ABORTED') return cfg.routeAborted === true
+    // 一律切换模式（用户 2026-10-23 指定为默认）：只要不是用户按停，就去试下一个模型。
+    // 注意 INFRA（inactive context）也返回 true，但那是**口径一致**而非「有效」——
+    // 实测该故障下 agent/request-error 钩子根本不触发（requests 有值、errorHook 为 0），
+    // 所以这里放开并不等于它能救回来，日志里会如实标注。
+    if (cfg.routeAllErrors !== false) return true
+    // ---- 以下为 routeAllErrors=false 时的保守策略（原逻辑，保留可回退）----
+    // INFRA 是宿主上下文已销毁：换谁都会在同一个地方抛错，所以不路由。
+    if (code === 'INFRA') return false
+    if (auto) return code !== 'ABORTED'
+    const set = codeSet()
+    if (set.has(code)) return true
+    if (/^HTTP_5\d\d$/.test(code)) return true
+    return false
+  }
+
+  // ---- 真实世界的失败往往没有分类 ----
+  // dsh-agent-loop 对非 LlmError 一律包成 { message, code: 'UNKNOWN' }（见
+  // dsh-agent-loop/lib/index.js:1021-1024）。实测：minimax 的「refresh_token 已失效，请重新登录」
+  // 就是 UNKNOWN —— 如果只看 code，凭证类故障在我们眼里等于「什么都没发生」，
+  // includeAuthAcrossProvider 这个开关等于死开关。
+  // 所以只在 code === 'UNKNOWN' 时，用错误文案做一次兜底归类；
+  // 归类结果仍然走同一套策略（AUTH 需显式开启，QUOTA/RATE_LIMIT 才直接接管），
+  // 所以误判的代价最多是「多换一次模型」，不会把不该切的切了。
+  const MESSAGE_RULES = [
+    // 基础设施故障优先：cordis 的 `cannot get required service "llm" in inactive context`
+    // 表示**插件/会话上下文已经销毁**，请求根本没发出去。这类错换模型、换厂商都无效，
+    // 必须排在最前面，否则会被下面的 5xx/网络规则误判成可切换故障，白白切一轮（2026-10-23 实测）。
+    [/inactive context|cannot get required service|sessionProjections/i, 'INFRA'],
+    [/refresh[_ ]token|重新登录|未登录|unauthori[sz]ed|invalid[ _-]?api[ _-]?key|api[ _-]?key|凭证|credential|access[ _-]?token/i, 'AUTH'],
+    [/insufficient[ _-]?balance|余额|额度|credits?[ _-]?(exhausted|insufficient)|quota[ _-]?(exceeded|exhausted)|超出配额/i, 'QUOTA'],
+    [/rate[ _-]?limit|too many requests|\b429\b|freestyle[ _-]?limit/i, 'RATE_LIMIT'],
+    [/timeout|timed out|etimedout|\b408\b|\b504\b/i, 'TIMEOUT'],
+    [/econnrefused|econnreset|enotfound|getaddrinfo|socket hang up|network error|fetch failed/i, 'TRANSPORT'],
+    // 流被上游掐断（2026-10-23 实测：码是 UPSTREAM，文案是下面这句，之前一条都不匹配）
+    [/stream ended before a completion event|upstream stream ended|may be incomplete|premature close|connection reset|socket closed|unexpected end of (stream|response)|terminated/i, 'TRANSPORT'],
+    [/context[ _-]?length|context window|maximum context|too many tokens|exceeds the model window|preflight_compress_failed|over-window/i, 'CONTEXT_WINDOW_EXCEEDED'],
+    [/\b50[0-9]\b|bad gateway|service unavailable|internal server error/i, 'SERVER'],
+    // 地区封锁（2026-10-25 实测）：宿主有时只给 UNKNOWN，靠文案兜底识别。
+    [/not available in your country|region[ _-]?blocked|country[ _-]?restricted|unsupported[ _-]?(country|region)|地区限制|区域限制/i, 'REGION_BLOCKED'],
+    // 放最后：只有前面那些「真的是网络/上游挂了」的规则都没命中，才认定为候选自身坏了。
+    // 顺序反了会把真 5xx 误判成「模型不可用」，冷却时间白等一轮（2026-10-23 实测教训）。
+    [CANDIDATE_DEFECT_TEXT, 'UNUSABLE'],
+  ]
+
+  function textOf(...values) {
+    return values
+      .map((value) => {
+        if (!value) return ''
+        if (typeof value === 'string') return value
+        if (typeof value.message === 'string') return value.message
+        return ''
+      })
+      .filter(Boolean)
+      .join(' ')
+      .slice(0, 400)
+  }
+
+  // 返回 { code, raw, refined }：raw 永远保留宿主给的原始码，方便对账。
+  function classify(rawCode, ...source) {
+    const code = String(rawCode ?? 'UNKNOWN')
+    // 别名优先：宿主自造码（如 UPSTREAM）先归一，再走后面的判定
+    const alias = CODE_ALIASES[code]
+    if (alias) return { code: alias, raw: code, refined: true, text: textOf(...source).slice(0, 120) }
+    // INVALID_REQUEST 默认不可切换（请求本身有问题）。但有一类「INVALID_REQUEST」其实是
+    // **候选/通道不可用**（实测 buddy: `Illegal API invocation from an unapproved channel`）——
+    // 这类换模型立刻就好，当成不可切换等于白死一轮。只在文案命中时才改写，其余原样放行。
+    if (code === 'INVALID_REQUEST') {
+      const text = textOf(...source)
+      if (CANDIDATE_DEFECT_TEXT.test(text)) {
+        return { code: 'UNUSABLE', raw: code, refined: true, text: text.slice(0, 120) }
+      }
+      return { code, raw: code, refined: false, text: text.slice(0, 120) }
+    }
+    // 已知码直接采用。但 UNKNOWN 与宿主/适配器自造的**未知码**都要走文案兜底 ——
+    // 照单全收会把自定义码（如 preflight_compress_failed 包装出来的）漏成「不可切换」。
+    // 注意 UNKNOWN 本身不算「已知码」，否则文本归类会被整个跳过（27 组回归踩过）。
+    if (code !== 'UNKNOWN' && (KNOWN_CODES.has(code) || /^HTTP_\d+$/.test(code))) return { code, raw: code, refined: false }
+    const text = textOf(...source)
+    if (!text) return { code, raw: code, refined: false }
+    for (const [re, mapped] of MESSAGE_RULES) {
+      if (re.test(text)) return { code: mapped, raw: code, refined: true, text: text.slice(0, 120) }
+    }
+    return { code, raw: code, refined: false, text: text.slice(0, 120) }
+  }
+
+
+  // ---- 模型窗口知识（纯本地，不发网络）----
+  // 三个来源：① 故障文案里的精确窗口（"exceeds the model window 262144"）
+  // ② 目录 description 的「128K context」字样 ③ supportedEfforts 顺手记下的 resolveModelInfo 结果。
+  // 用途：窗口类故障换目标时，绝不把请求再塞进装不下的模型。
+  const windows = new Map() // `${provider}${SEP}${model}` -> tokens
+  function learnWindow(providerId, modelId, tokens) {
+    const n = Number(tokens)
+    if (n > 0) windows.set(`${providerId}${SEP}${modelId}`, Math.round(n))
+  }
+  function windowTokensOf(providerId, model) {
+    const id = typeof model === 'object' ? model.id : model
+    const key = `${providerId}${SEP}${id}`
+    if (windows.has(key)) return windows.get(key)
+    let w = 0
+    if (model && typeof model === 'object') {
+      w = Number(model.contextWindow ?? model.maxContextTokens ?? 0) || 0
+      if (!w && typeof model.description === 'string') {
+        const m = model.description.match(/(\d+(?:\.\d+)?)\s*([KM])\s*context/i)
+        if (m) w = Math.round(Number(m[1]) * (m[2].toUpperCase() === 'M' ? 1048576 : 1024))
+      }
+    }
+    if (w > 0) windows.set(key, w)
+    return w > 0 ? w : undefined
+  }
+  // 从故障文案提取「至少要多大窗口」，顺带记下出事模型的真实窗口
+  function windowNeedOf(route, ...source) {
+    const text = textOf(...source)
+    let need = 0
+    const req = text.match(/context\s*~?\s*([\d,]+)\s*tokens/i)
+    if (req) need = Number(req[1].replace(/,/g, ''))
+    const win = text.match(/exceeds the model window\s*([\d,]+)/i)
+    if (win && route) learnWindow(route.provider, route.model, Number(win[1].replace(/,/g, '')))
+    return need
+  }
+
+  function cooling(key) {
+    const hit = cooldowns.get(key)
+    if (!hit) return false
+    if (hit.until > Date.now()) return true
+    cooldowns.delete(key)
+    return false
+  }
+
+  function cool(route, code) {
+    // 窗口不够和额度一样是「不会自己好」的故障：模型的 contextWindow 是物理属性
+    const quota = /QUOTA/.test(code) || code === 'CONTEXT_WINDOW_EXCEEDED'
+    const base = quota ? cfg.quotaCooldownMs : cfg.cooldownMs
+    // 连续命中同一模型时指数退避，避免在少数模型之间来回抖动
+    const previous = cooldowns.get(keyOf(route))
+    const count = (previous?.count ?? 0) + 1
+    const until = Date.now() + Math.min(base * 2 ** (count - 1), Math.max(base, cfg.quotaCooldownMs))
+    cooldowns.set(keyOf(route), { until, code, count, model: route.model })
+    return until
+  }
+
+  // 记一次「这个厂商又失败了」，返回到目前为止的连续次数（90s 窗内）。
+  function bumpProviderFail(provider) {
+    if (typeof provider !== 'string' || provider.length === 0) return 0
+    const now = Date.now()
+    const previous = providerFails.get(provider)
+    const count = previous && now - previous.at <= PROVIDER_FAIL_WINDOW_MS ? previous.count + 1 : 1
+    providerFails.set(provider, { count, at: now })
+    if (providerFails.size > 200) {
+      for (const [key, value] of providerFails) {
+        if (now - value.at > PROVIDER_FAIL_WINDOW_MS) providerFails.delete(key)
+      }
+    }
+    return count
+  }
+
+  // 厂商级故障：同一厂商在窗口内连续失败达到阈值 ⇒ 同厂商换模型已经没有意义。
+  function providerLevelFailure(provider) {
+    const hit = providerFails.get(provider)
+    if (!hit) return false
+    if (Date.now() - hit.at > PROVIDER_FAIL_WINDOW_MS) return false
+    const threshold = providerThresholdOf()
+    return hit.count >= threshold
+  }
+
+  // 健康判据与 index.js 的 visible() 同源，但不依赖 filterCatalog 开关：
+  // failover 必须自己确认「这个模型上次检测是 ok」，否则会把请求送到已知坏模型。
+  function healthy(providerId, modelId) {
+    const record = currentState()?.providers?.[providerId]
+    if (!record) return true // 从未检测过：保留，靠失败再来一次
+    // 只按模型判定，不看厂商级熔断：同厂商其它模型失败不代表这个模型不可用。
+    if ((record.disabled ?? []).includes(modelId) && !(record.manual ?? []).includes(modelId)) return false
+    const health = record.models?.[modelId]
+    if (!health) return true
+    return health.state === 'ok'
+  }
+
+  // [@ 2026-10-29T00:40:00+08:00 | 桌宠池隔离,会话钉回池内,切换限池 | 项目 | E:/DSH-model-health/failover.js#L575-L615 | 关联:E:/DSH-pet/index.js#L507-L530,index.js#L354-L378]
+  // 桌宠工作区的会话只跑「模型健康 → 桌宠模型」里打开的那些模型。
+  // 为什么不做在目录过滤里：宿主的选择器目录是全局一份（session/modelCatalog 无参数、
+  // buildModelCatalog 只调 ctx.llm.listModels(provider)），按会话过滤做不到；
+  // 所以改在请求路由这一层做——列表仍显示全量，但桌宠会话的请求不会露出池外模型。
+  // 判定口径与桌宠插件自己一致：session.header.cwd === 桌宠工作区路径（E:/DSH-pet/index.js#L507-L530）。
+  let petWs = { at: 0, path: '' }
+  function petWorkspacePath() {
+    if (Date.now() - petWs.at < 30_000) return petWs.path
+    let path = ''
+    try {
+      const raw = readFileSync(join(homedir(), '.dsh', 'pet', 'state.json'), 'utf8')
+      const value = JSON.parse(raw)?.workspace
+      if (typeof value === 'string') path = value
+    } catch {
+      // 桌宠没装/没配：当作不存在，行为回到全局（fail-open）
+    }
+    petWs = { at: Date.now(), path }
+    return path
+  }
+  const normPath = (value) => String(value).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  // 池子为空时返回 undefined —— 空的池子不该把桌宠会话变成「没有任何可用模型」。
+  function petPoolOf() {
+    try {
+      const keys = currentState()?.pet?.models
+      return Array.isArray(keys) && keys.length > 0 ? new Set(keys) : undefined
+    } catch {
+      return undefined
+    }
+  }
+  function petScopeOf(agent) {
+    try {
+      const pool = petPoolOf()
+      if (pool === undefined) return undefined
+      const workspace = petWorkspacePath()
+      const cwd = agent?.session?.header?.cwd
+      if (!workspace || typeof cwd !== 'string' || cwd.length === 0) return undefined
+      return normPath(cwd) === normPath(workspace) ? pool : undefined
+    } catch {
+      return undefined
+    }
+  }
+  // 会话标记：stream guard 只有 request.sessionId，拿不到 cwd，靠这里补。
+  const petSessions = new Map()
+  function markPetSession(sessionId, isPet) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return
+    if (isPet) petSessions.set(sessionId, Date.now())
+    else petSessions.delete(sessionId)
+    if (petSessions.size > 400) {
+      const cutoff = Date.now() - 12 * 60 * 60 * 1000
+      for (const [id, at] of petSessions) if (at < cutoff) petSessions.delete(id)
+    }
+  }
+  function petPoolForSession(sessionId) {
+    return typeof sessionId === 'string' && petSessions.has(sessionId) ? petPoolOf() : undefined
+  }
+
+  function score(candidate, current, latencyOf) {    let value = 0
+    if (candidate.provider === current.provider) value += 1000 // 同厂商优先：凭证/计费/合规都不变
+    for (const re of preferRe) if (re.test(candidate.model)) value += 2000
+    const latency = latencyOf(candidate.provider, candidate.model)
+    if (Number.isFinite(latency)) value -= Math.min(400, latency / 20) // 越快越靠前，权重不超过半档
+    return value
+  }
+
+  function latencyOf(providerId, modelId) {
+    const health = currentState()?.providers?.[providerId]?.models?.[modelId]
+    return health?.latencyMs
+  }
+
+  async function pick(current, options = {}) {
+    const includeCurrent = options.includeCurrent === true
+    // 凭证类错误：同厂商换模型没有意义（共用 key），只在别的厂商里找
+    const otherProvidersOnly = options.otherProvidersOnly === true
+    // 窗口类故障：只挑装得下的模型（见 windowTokensOf）
+    const minWindow = Number(options.minWindow) || 0
+    // 桌宠会话：候选只允许池内模型（undefined = 不限，普通会话走这条）
+    const petPool = options.petPool
+    const providers = ctx.llm.listProviders()
+    let out = []
+    for (const provider of providers) {
+      if (regionBlocked.has(provider.id)) continue
+      if (!cfg.allowCrossProvider && provider.id !== current.provider) continue
+      if (otherProvidersOnly && provider.id === current.provider) continue
+      let models = []
+      try {
+        // allowFetch:false —— 换模型是热路径，绝不在这里发网络请求
+        models = (await catalogOf(provider.id, { allowFetch: false })) ?? []
+      } catch {
+        continue
+      }
+      for (const model of models) {
+        const same = provider.id === current.provider && model.id === current.model
+        if (same && !includeCurrent) continue
+        if (!healthy(provider.id, model.id)) continue
+        // 桌宠会话的候选只从池子里出（options.petPool 由调用方按会话判定）
+        if (petPool !== undefined && !petPool.has(provider.id + '/' + model.id)) continue
+        if (excludeRe.some((re) => re.test(model.id))) continue
+        if (cooling(`${provider.id}${SEP}${model.id}`)) continue
+        const win = windowTokensOf(provider.id, model)
+        // 已知装不下的绝不再送进同一个坑——换模型对「装不下」毫无意义
+        if (minWindow > 0 && win !== undefined && win < minWindow) continue
+        out.push({ provider: provider.id, model: model.id, win })
+      }
+    }
+    if (out.length === 0) return undefined
+    // 有「已知装得下」的候选就只在它们里挑；全未知才退而求其次碰运气
+    // （碰错了也没关系：下一次窗口故障会把它的窗口教给 windows 表）
+    if (minWindow > 0) {
+      const known = out.filter((r) => r.win !== undefined)
+      if (known.length > 0) out = known
+    }
+    out.sort((a, b) => score(b, current, latencyOf) - score(a, current, latencyOf))
+    return { provider: out[0].provider, model: out[0].model }
+  }
+
+  function budgetLeft(sessionId, turn, auto) {
+    const key = `${sessionId}${SEP}${turn}`
+    const used = turnSwitches.get(key) ?? 0
+    const limit = auto ? cfg.autoMaxSwitchesPerTurn : cfg.maxSwitchesPerTurn
+    return used < limit
+  }
+
+  // pins 只服务「同一 turn 维持备用模型 / Auto 跨 turn sticky」，会话走完就没用了。
+  // 长时间运行会累积，超过上限从最旧（最早插入）的开始丢。
+  function setPin(sessionId, value) {
+    pins.set(sessionId, value)
+    const limit = Number(cfg.maxPins) > 0 ? Number(cfg.maxPins) : 500
+    if (pins.size <= limit) return value
+    let drop = pins.size - Math.max(1, Math.floor(limit / 2))
+    for (const key of pins.keys()) {
+      if (drop <= 0) break
+      if (key === sessionId) continue
+      pins.delete(key)
+      drop -= 1
+    }
+    return value
+  }
+
+  // 记录「用户这一轮手动选了什么」，同样带上限，避免长跑累积。
+  // 读「开了 Auto 之后用户手动选过什么」。
+  // session 里每次手动/程序化改选都会 append 一条 model/selection，时间戳用于和 Auto 的启用时刻比较；
+  // 我们自己 applyRoute 写的那条与 state.applied 相同，调用方会排除。
+  function recentUserSelection(agent, since) {
+    try {
+      const events = agent?.session?.snapshotEvents?.()
+      if (!Array.isArray(events) || events.length === 0) return undefined
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const event = events[i]
+        if (event?.type !== 'model/selection') continue
+        if (!(Number(event.time ?? 0) > since)) return undefined
+        const provider = event.data?.provider
+        const model = event.data?.model
+        if (!provider || !model) return undefined
+        return { provider, model }
+      }
+    } catch {
+      // 会话日志不可读时按「没有手动选择」处理
+    }
+    return undefined
+  }
+
+  function setUserPick(sessionId, turn, route) {
+    userPicks.set(sessionId, { turn, provider: route.provider, model: route.model })
+    const limit = Number(cfg.maxPins) > 0 ? Number(cfg.maxPins) : 500
+    if (userPicks.size <= limit) return
+    let drop = userPicks.size - Math.max(1, Math.floor(limit / 2))
+    for (const key of userPicks.keys()) {
+      if (drop <= 0) break
+      if (key === sessionId) continue
+      userPicks.delete(key)
+      drop -= 1
+    }
+  }
+
+  function spend(sessionId, turn) {
+    const key = `${sessionId}${SEP}${turn}`
+    turnSwitches.set(key, (turnSwitches.get(key) ?? 0) + 1)
+    // Map 保持插入顺序：超量时从最旧的开始丢弃，不动刚写入的计数
+    if (turnSwitches.size > 400) {
+      let drop = turnSwitches.size - 200
+      for (const k of turnSwitches.keys()) {
+        if (drop-- <= 0) break
+        turnSwitches.delete(k)
+      }
+    }
+  }
+
+
+
+  function overrideConfig(resolved, route, reasoningEffort) {
+    const { reasoningEffort: _dropped, ...rest } = resolved
+    // reasoningEffort 是模型私有参数：新模型支持同一个档位就保留，不支持才丢弃
+    // （由 alignEffort 判定），否则新模型可能抛 UNSUPPORTED_REASONING_EFFORT。
+    return {
+      ...rest,
+      provider: route.provider,
+      model: route.model,
+      ...reasoningEffort === undefined ? {} : { reasoningEffort },
+    }
+  }
+
+  // 思考度对齐：不同模型的 effort 档位不是同一套（有的 minimal/low/medium/high，
+  // 有的只有 high）。这里先问目标模型支持哪些，能保留原档位就保留，
+  // 保留不了才回落到它自己的默认值 —— 而不是无脑清空。
+  const effortCache = new Map() // `${provider}\0${model}` -> Set<string> | null
+  async function supportedEfforts(route) {
+    const key = `${route.provider}${SEP}${route.model}`
+    if (effortCache.has(key)) return effortCache.get(key)
+    let ids = null
+    try {
+      const info = await ctx.llm.resolveModelInfo(route.provider, route.model)
+      // 顺带记下窗口知识：resolveModelInfo 是唯一能拿到权威 contextWindow 的本地路径
+      learnWindow(route.provider, route.model, info?.context?.contextWindow ?? info?.contextWindow ?? info?.maxContextTokens)
+      const efforts = info?.reasoning?.efforts
+      if (Array.isArray(efforts)) {
+        ids = new Set(efforts.map((item) => String(item?.id)).filter((id) => id.length > 0))
+        if (ids.size === 0) ids = null
+      }
+    } catch {
+      ids = null
+    }
+    effortCache.set(key, ids)
+    if (effortCache.size > 500) effortCache.clear()
+    return ids
+  }
+
+  async function alignEffort(source, route) {
+    const effort = source?.reasoningEffort
+    if (effort === undefined || effort === null || effort === '') return undefined
+    const ids = await supportedEfforts(route)
+    if (ids === null) return undefined // 查询失败：宁可回落到默认，也不要冒 UNSUPPORTED 的风险
+    return ids.has(String(effort)) ? effort : undefined
+  }
+
+  // 子代理（subagent）不归 API 会话管理层管，别去碰它的 selection 对象；
+  // 它只需要请求层改写 + failover 就够。
+  function isTopLevel(agent) {
+    try {
+      const registry = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents
+      if (!registry || typeof registry.roots !== 'function') return true
+      return registry.roots().includes(agent)
+    } catch {
+      return true
+    }
+  }
+
+  // 首选路径：走官方 sessionController 的 selection API，等价于「用户自己换模型」——
+  // 会写进 model/selection 事件（durable、可重放）、同步输入框显示，
+  // 并由 installModelSelection 在 agent/request 里无条件生效，不依赖监听器顺序。
+  // 这条路不可用时（服务缺失/版本变动/子代理），onRequest 里的 waterfall 改写会兜底。
+  function applyRoute(agent, route, reasoningEffort) {
+    const next_ = {
+      provider: route.provider,
+      model: route.model,
+      ...reasoningEffort === undefined ? {} : { reasoningEffort },
+    }
+    try {
+      if (!isTopLevel(agent)) {
+        stats.appliedByWaterfall += 1
+        return 'waterfall'
+      }
+      const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
+      const agents = controller?.agents
+      if (agents && typeof agents.selectForNextRequest === 'function') {
+        agents.selectForNextRequest(agent, next_)
+        // selectForNextRequest 只改 current（下一次装配快照才生效）；
+        // 当前失败的这一步已经算过装配，必须同时改 assembled 才能让紧随其后的重试立刻换模型。
+        const selection = typeof agents.selectionFor === 'function' ? agents.selectionFor(agent) : undefined
+        if (selection) {
+          selection.current = next_
+          selection.assembled = next_
+        }
+        stats.appliedByController += 1
+        return 'controller'
+      }
+    } catch (error) {
+      logger?.warn?.(`[model-health] failover: 无法通过 sessionController 切换，退回请求层改写: ${error?.message ?? error}`)
+    }
+    stats.appliedByWaterfall += 1
+    return 'waterfall'
+  }
+
+  // 会话**此刻实际在用**的模型。payload 只带 provider，model 与思考档位要从请求头取；
+  // 会话刚建立、还没有 request/header 落盘时退到 AgentOptions 上配的值。
+  // 拿不到 model 就返回 undefined —— 绝不猜：冷却记在空路线上会让 pick 把刚失败的那个再挑回来。
+  function currentRoute(agent, payload) {
+    const headerConfig = agent.session?.requestHeader?.()?.config
+    const model = headerConfig?.model || agent.options?.model || ''
+    if (!model) return undefined
+    return {
+      provider: headerConfig?.provider ?? payload?.provider ?? '',
+      model,
+      ...headerConfig?.reasoningEffort === undefined ? {} : { reasoningEffort: headerConfig.reasoningEffort },
+    }
+  }
+
+  // ---- 扩展点 1：请求失败后决定是否换模型重试 ----
+  async function onRequestError(payload, next) {
+    if (cfg.enabled === false) return next()
+    const agent = payload?.agent
+    const failure = payload?.failure
+    const signal = payload?.signal
+    if (!agent || signal?.aborted) return next()
+    const verdict = classify(failure?.code, failure, failure?.cause)
+    const code = verdict.code
+    const sessionId = agent.session?.id
+    const autoEntry = sessionId ? autoEntryFor(sessionId, agent) : undefined
+    const auto = autoEntry !== undefined
+    const routable = routeable(code, auto)
+    // 「候选自己坏了」这类失败必须回流成健康状态：探测 ok 只证明端点+模型名存在，
+    // 证明不了它在真实请求形状下能用。回流后这类模型才会退出选择器（用户报的第二个问题）。
+    if (code === 'UNUSABLE' || defectEvidence(textOf(failure, failure?.cause))) {
+      const failedRoute = currentRoute(agent, payload)
+      if (failedRoute) reportRealFailure?.(failedRoute, 'UNUSABLE', textOf(failure, failure?.cause))
+    }
+    // 归类留痕必须与「切不切」解耦。以前这些计数绑在 `!routeable` 分支里，一旦开启
+    // 「一律切换」，unclassified / infra 这两个排障信号会直接归零 —— 等于用可见性换连续性，
+    // 下次再出事故就没有证据了。
+    if (verdict.raw !== 'ABORTED') {
+      if (code === 'INFRA') {
+        // 认出来了但换模型无效（死上下文）：单独计数，别淹没真正的「未识别码」。
+        stats.infra += 1
+        note({ kind: 'infra', sessionId, turn: payload.turn, code, raw: verdict.raw, text: verdict.text, routed: routable })
+        logger?.warn?.(
+          `[model-health] failover: 上下文已失效（inactive context），${routable ? '仍按「一律切换」尝试' : '不换模型'}（换模型对本类故障实测无效）→ ${verdict.text || '(无消息)'}`,
+        )
+      } else if (verdict.refined) {
+        note({ kind: 'refined', sessionId, turn: payload.turn, code, raw: verdict.raw, text: verdict.text })
+      } else if (!RAW_KNOWN(String(verdict.raw))) {
+        // 只有「宿主给的码我们本来就不认识」才算 unclassified。
+        // 2026-10-23 真流量踩到过：把留痕提到主路径后，AUTH / SERVER 这些**已知码**
+        // 也被记成 unclassified（实测 unclassified=4，其中 2 个是 AUTH）——
+        // 那把「认得出来」和「认不出来」混成一锅，排障信号直接失效。
+        stats.unclassified += 1
+        note({ kind: 'unclassified', sessionId, turn: payload.turn, code, raw: verdict.raw, text: verdict.text, routed: routable })
+        logger?.warn?.(
+          `[model-health] failover: 未识别的失败码 ${verdict.raw}，${routable ? '按「一律切换」仍尝试换模型' : '不换模型'} → ${verdict.text || '(无消息)'}`,
+        )
+      }
+    }
+    if (!routable) {
+      // 只剩两种：ABORTED（用户按停），或 routeAllErrors=false 下白名单外的码。
+      if (code === 'UNUSABLE') {
+        // 兜底：配置里没把 UNUSABLE 列进可切换码时走到这里（例如老配置显式写了 codes 数组）。
+        // 不切换是本分，但**必须把这个候选记进冷却** —— 否则 pick() 会凭 health.state==='ok'
+        // 每轮把它重新挑回来，一次故障就演成一串假切换。冷却与「切不切」是两件事。
+        const route = currentRoute(agent, payload)
+        if (route) {
+          cool(route, code)
+          bumpProviderFail(route.provider)
+          stats.unusable += 1
+          note({
+            kind: 'unusable',
+            sessionId,
+            turn: payload.turn,
+            route: describe(route),
+            raw: verdict.raw,
+            text: verdict.text,
+            reason: 'not-routeable',
+          })
+          logger?.warn?.(
+            `[model-health] failover: ${describe(route)} 不可调用（${verdict.text || verdict.raw}）→ 已冷却该候选（可切换码里没配 UNUSABLE，本次不换模型）`,
+          )
+        }
+      }
+      return next()
+    }
+
+    // 同模型重试只对「瞬时」故障有意义。两类故障重试 100 次也不会好，必须立刻换：
+    //  - CONTEXT_WINDOW_EXCEEDED：窗口是模型物理属性（实测 502 preflight_compress_failed 连撞两次）
+    //  - 免费层/额度用尽（FreeUsageLimitError、Insufficient Balance）：同模型短期内不会恢复
+    //    （实测 FreeUsageLimitError 被下游同模型重试 5 次全空转，用户被迫手动中止）
+    const failText = textOf(failure, failure?.cause)
+    const futileSameModelRetry =
+      code === 'CONTEXT_WINDOW_EXCEEDED' ||
+      // 地区封锁：同一模型/同一通道重试 100 次还是同一句 403（2026-10-25 实测）
+      code === 'REGION_BLOCKED' ||
+      // 「unapproved channel」「model_error」重试 100 次还是同一句：是资格问题，不是瞬时抖动。
+      code === 'UNUSABLE' ||
+      /FreeUsageLimitError|free tier|free usage|usage limit|insufficient[ _-]?balance|余额不足|额度不足/i.test(failText)
+    // 先让下游（llm-retry）按自己的策略在同模型上重试；它安排了重试就跟随，
+    // 这样 429 带 Retry-After 时仍走最省额度的路径。
+    let downstream
+    try {
+      downstream = await next()
+    } catch (error) {
+      throw error
+    }
+    if (downstream?.kind === 'retry' && !futileSameModelRetry) return downstream
+
+    if (!sessionId) return downstream
+    // payload 只带 provider；model 与思考档位要从会话当前请求头取。
+    // 会话刚建立、还没有 request/header 落盘时，退到 AgentOptions 上配的值 ——
+    // 拿不到 model 就绝不乱切：不然冷却会记在一条空路线上，pick 还可能把刚失败的那个再挑回来。
+    const route = currentRoute(agent, payload)
+    if (!route) {
+      stats.triggered += 1
+      stats.gaveUp += 1
+      note({ kind: 'unattributed', sessionId, turn: payload.turn, code, from: String(payload.provider ?? '?') })
+      logger?.warn?.(`[model-health] failover: ${code} 但拿不到失败的模型名（会话还没有请求头），不切换`)
+      return downstream
+    }
+
+    stats.triggered += 1
+    const until = cool(route, code)
+
+    // 地区封锁：整条通道退出候选（见 regionBlocked 注释）。
+    // 必须在这里学，而不是等 healthy() 的 30 分钟厂商黑名单 —— 那套要求「同厂商 2 个不同模型失败」，
+    // 而地区封锁一个模型 403 就足以证明整条通道在国内不可用。
+    if (code === 'REGION_BLOCKED' && route.provider) {
+      regionBlocked.add(route.provider)
+      note({ kind: 'region-blocked', sessionId, turn: payload.turn, provider: route.provider, route: describe(route), text: verdict.text })
+      logger?.warn?.(
+        `[model-health] failover: ${describe(route)} 地区封锁（${verdict.text || verdict.raw}）→ 本进程内不再把 ${route.provider} 作为候选`,
+      )
+    }
+
+    // 候选不可用：cool() 已经把这条 route 记进冷却，pick() 之后不会再把它挑回来。
+    // 这正是「把一次故障演成一串假切换」的止血点 —— 之前 health.state 一直是 ok，
+    // 冷却表里也没有它，于是每轮都会被重新选中、重新失败一次。
+    if (code === 'UNUSABLE') {
+      stats.unusable += 1
+      note({ kind: 'unusable', sessionId, turn: payload.turn, route: describe(route), raw: verdict.raw, text: verdict.text })
+      logger?.warn?.(
+        `[model-health] failover: ${describe(route)} 不可调用（${verdict.text || verdict.raw}）→ 冷却该候选并换模型`,
+      )
+    }
+
+    // 厂商级判定排在预算检查之前：即使预算已耗尽也要留下 escalation 记录，
+    // 否则事后只能看到「budget」而看不到「其实已经判定为厂商级故障」。
+    // 注意**不退还预算** —— 每轮切换上限是防切换风暴的硬约束，
+    // 「跨厂商该重给预算」这个猜想没有证据支撑（2026-10-23 实测那次失败是目标厂商自己报错，
+    // 不是预算不够），拿安全属性去换未经验证的假设不划算。
+    bumpProviderFail(route.provider)
+    const providerLevel = providerLevelFailure(route.provider)
+    if (providerLevel) {
+      stats.providerEscalations += 1
+      note({ kind: 'provider-escalation', sessionId, turn: payload.turn, provider: route.provider, code })
+      logger?.warn?.(
+        `[model-health] failover: ${route.provider} 连续失败，判定厂商级故障 → 强制跨厂商切换（同厂商换模型无效）`,
+      )
+    }
+
+    if (!budgetLeft(sessionId, payload.turn ?? 0, auto)) {
+      stats.gaveUp += 1
+      note({ kind: 'budget', sessionId, turn: payload.turn, code, from: describe(route) })
+      const limit = auto ? cfg.autoMaxSwitchesPerTurn : cfg.maxSwitchesPerTurn
+      logger?.warn?.(
+        `[model-health] failover: ${describe(route)} ${code}，本 turn 已达切换上限 ${limit}，不再切换`,
+      )
+      // 注定无效的同模型重试（窗口/额度）就别再让下游空转烧预算了
+      return futileSameModelRetry ? undefined : downstream
+    }
+
+    // 窗口类故障：带上「至少要多大窗口」，别把请求再塞进装不下的模型
+    const minWindow = code === 'CONTEXT_WINDOW_EXCEEDED' ? windowNeedOf(route, failure, failure?.cause) : 0
+    // 厂商级故障升级：同一厂商连续失败到阈值后，只往别的厂商找。
+    // （判定与预算退还已在上方完成，这里只负责把它传给 pick）
+    const next_ = await pick(route, {
+      otherProvidersOnly: CREDENTIAL_CODES.has(code) || providerLevel,
+      minWindow,
+      // 桌宠会话换模型同样只在池内换
+      petPool: petScopeOf(payload?.agent),
+    })
+    if (!next_) {
+      stats.gaveUp += 1
+      note({ kind: 'exhausted', sessionId, turn: payload.turn, code, from: describe(route), ...minWindow ? { need: minWindow } : {} })
+      logger?.warn?.(
+        `[model-health] failover: ${describe(route)} ${code}，没有可用候选模型${minWindow ? `（需要 ≥${minWindow} tokens 窗口）` : ''}`,
+      )
+      return futileSameModelRetry ? undefined : downstream
+    }
+
+    spend(sessionId, payload.turn ?? 0)
+    // 先问目标模型支不支持原来的思考档位，能把用户的设置带过去就带过去
+    const effort = await alignEffort(route, next_)
+    const previous = pins.get(sessionId)
+    setPin(sessionId, {
+      turn: payload.turn ?? 0,
+      provider: next_.provider,
+      model: next_.model,
+      ...effort === undefined ? {} : { effort },
+      origin:
+        previous && previous.turn === payload.turn
+          ? previous.origin
+          : { provider: route.provider, model: route.model },
+      switches: (previous?.switches ?? 0) + 1,
+      // Auto 模式下切换是跨 turn 持续的意图，不能在下个 turn 把用户拽回失败的模型
+      sticky: auto,
+    })
+    const applied = applyRoute(agent, next_, effort)
+    if (auto) {
+      const state = autoEntry
+      if (state) {
+        state.applied = { provider: next_.provider, model: next_.model }
+        state.appliedVia = applied
+        // 切换发生了：用户手选的首选已被自动兜底取代，解除「不要抢」标记
+        delete state.userRoute
+        // origin 必须一起记：否则下一次请求看到「会话里仍是 a」，会被误判成用户手动改模型
+        state.origin ??= { provider: route.provider, model: route.model }
+      }
+    }
+    stats.switched += 1
+    // 同步「我们上一次真正生效的 route」，否则下一轮会把自己切的结果误判成用户手动改选。
+    // controller 路径会话里已经是 next_；只能请求层改写时会话里仍是 route（pin.origin 兜底识别）。
+    lastRoutes.set(
+      sessionId,
+      applied === 'controller'
+        ? { provider: next_.provider, model: next_.model }
+        : { provider: route.provider, model: route.model },
+    )
+    note({
+      kind: 'switch',
+      sessionId,
+      turn: payload.turn,
+      code,
+      // 用文案归类出来的，把原始码和原文一起留下，方便复盘到底是不是真凭证问题
+      ...verdict.refined ? { raw: verdict.raw, text: verdict.text } : {},
+      from: describe(route),
+      to: describe(next_),
+      applied,
+      cooldownUntil: until,
+    })
+    logger?.warn?.(
+      `[model-health] failover: ${describe(route)} 失败（${code}${verdict.refined ? `←${verdict.raw}` : ''}），本 turn 切换到 ${describe(next_)}，该模型冷却至 ${new Date(until).toLocaleTimeString()}`,
+    )
+    return { kind: 'retry' }
+  }
+
+  // ---- 扩展点 2：请求发出前改写路由 ----
+  async function onRequest(payload, next) {
+    const resolved = await next()
+    if (!resolved || typeof resolved !== 'object') return resolved
+    if (cfg.enabled === false) return resolved
+    const agent = payload?.agent
+    const sessionId = agent?.session?.id
+    if (!sessionId) return resolved
+    const turn = payload?.turn ?? 0
+    // 子代理通过 session.header.parentSession 继承父会话的 Auto
+    const autoEntry = autoEntryFor(sessionId, agent)
+    const auto = autoEntry !== undefined
+
+    const sameRoute = (a, b) => Boolean(b) && a.provider === b.provider && a.model === b.model
+    const lastEffective = lastRoutes.get(sessionId)
+    // 每次真正生效的返回都要记下来，否则「这次变了」分不清是我们自己切的还是用户切的。
+    const ret = (config) => {
+      if (config && typeof config === 'object' && config.provider) {
+        lastRoutes.set(sessionId, { provider: config.provider, model: config.model })
+      }
+      return config
+    }
+
+    // [@ 2026-10-29T00:42:00+08:00 | 桌宠会话钉回池内,列表全量但实际不出池 | 项目 | E:/DSH-model-health/failover.js#L1120-L1145]
+    // 桌宠工作区的会话：选择器列表是宿主全局一份（无法按会话过滤），所以在这里把路由钉回池内。
+    // 用户即使在桌宠会话里选了池外模型，实际请求也只落在池内模型上，标签会跟着跳到池内那个。
+    // 池子里挑不出候选（全都冷却/池为空）时原样放行——fail-open，绝不把桌宠的会话卡死。
+    const petPool = petScopeOf(agent)
+    markPetSession(sessionId, petPool !== undefined)
+    if (petPool !== undefined && !petPool.has(resolved.provider + '/' + resolved.model)) {
+      const inside = await pick(resolved, { includeCurrent: true, petPool })
+      if (inside) {
+        const effort = await alignEffort(resolved, inside)
+        setPin(sessionId, {
+          turn,
+          provider: inside.provider,
+          model: inside.model,
+          ...(effort === undefined ? {} : { effort }),
+          origin: { provider: resolved.provider, model: resolved.model },
+          switches: 0,
+          sticky: true,
+        })
+        note({ kind: 'pet-pool-pin', sessionId, turn, from: describe(resolved), to: describe(inside) })
+        applyRoute(agent, inside, effort)
+        return ret(overrideConfig(resolved, inside, effort))
+      }
+    }
+
+    // [@ 2026-10-24T01:05:00+08:00 | Auto与手动选择共存,不退出Auto,手动=首选+失败照切 | 项目 | E:/DSH-model-health/failover.js#L991-L1020]
+    // Auto 模式下用户手动改选：**不再退出 Auto**。
+    // 用户明确要求两者共存：手动选择 = 本会话的首选路由，它失败时下面的错误路径照常自动切换。
+    // 旧行为（手动即退出 Auto）等于逼用户在「我选的模型」和「任务不中断」之间二选一，是多余的对立。
+    if (auto) {
+      const state = autoEntry
+      const same = (value, target) =>
+        Boolean(target) && value.provider === target.provider && value.model === target.model
+      const trustworthy = state?.appliedVia === 'controller' || state?.appliedVia === 'session'
+      const userChanged =
+        trustworthy && state?.applied && !same(resolved, state.applied) && !same(resolved, state.origin)
+      if (userChanged) {
+        pins.delete(sessionId)
+        state.userRoute = { provider: resolved.provider, model: resolved.model }
+        // 落点同步成用户的选择：否则下一轮会把同一个选择再判一次「用户改选」
+        state.applied = { provider: resolved.provider, model: resolved.model }
+        state.appliedVia = 'session'
+        state.origin = { provider: resolved.provider, model: resolved.model }
+        setUserPick(sessionId, turn, resolved)
+        stats.autoUserOverrides += 1
+        note({ kind: 'auto-user-pick', sessionId, turn, route: describe(resolved) })
+        logger?.info?.(
+          `[model-health] failover: Auto 模式下用户手动选择 ${describe(resolved)}，作为首选（失败照常自动切换）`,
+        )
+        return ret(resolved)
+      }
+    }
+
+    // 用户手动换了模型：既不是我们上次实际生效的、也不是钉住的/进来时的那一个。
+    // 这时**本轮完全不干预**（不抢占、不改写、不退出 Auto 的判断已在上一步做过）——
+    // 用户想要更聪明的模型是很正常的诉求，不能被我们悄悄改回备用模型。
+    // 万一它真的不可用，下一轮 agent/request-error 会立刻接手。
+    const pinNow = pins.get(sessionId)
+    const pinMatch = pinNow !== undefined && (sameRoute(resolved, pinNow) || sameRoute(resolved, pinNow.origin))
+    if (lastEffective !== undefined && !sameRoute(resolved, lastEffective) && !pinMatch) {
+      pins.delete(sessionId)
+      setUserPick(sessionId, turn, resolved)
+      stats.userPicks += 1
+      note({ kind: 'user-pick', sessionId, turn, route: describe(resolved) })
+      logger?.info?.(`[model-health] failover: 检测到手动选择 ${describe(resolved)}，本轮不改写路由`)
+      return ret(resolved)
+    }
+
+    // 已经切换过：同一 turn 内维持备用模型；Auto 模式下跨 turn 也维持，
+    // 因为「自动」是持续意图，不该在下个 turn 把用户拽回刚失败的模型。
+    const pin = pinNow
+    if (pin) {
+      if (turn === pin.turn || pin.sticky === true) {
+        if (sameRoute(resolved, pin)) return ret(resolved)
+        return ret(overrideConfig(resolved, pin, pin.effort))
+      }
+      pins.delete(sessionId) // turn 前进且非 Auto：恢复用户自己的选择
+    }
+
+    // 用户刚在这一轮选过模型：哪怕它在冷却里，也先让他试一次（错了下一轮再接管，
+    // 并且那时会有一次失败可供 agent/request-error 立即换）。避免「我选的模型标签
+    // 一秒就自己跳走」这种惊吓。
+    const userPick = userPicks.get(sessionId)
+    if (userPick !== undefined && userPick.turn === turn) return ret(resolved)
+
+    // Auto 模式且还没有落点：从全部健康模型里挑最优（含当前这个）
+    if (auto) {
+      const state = autoEntry
+      // 刚被选定的模型（90 秒内）不抢：新会话创建时宿主会写一条 model/selection，
+      // 用户手动选也会写一条，两者在事件层面分不出来 —— 而「抢先改写」的代价
+      // （用户看着自己选的模型被换掉、或刚开的会话被塞一个陌生模型）远大于「晚一轮再挑最优」。
+      // 所以只要这个选择是新鲜的、而且仍在会话里，Auto 就让它先跑；失败照常自动切换。
+      const fresh = recentUserSelection(agent, Date.now() - 90_000)
+      if (fresh && sameRoute(resolved, fresh)) return ret(resolved)
+      // 用户手选过（已确证的那条）、且会话仍指向它：Auto 不抢。这就是「手动优先，自动兜底」。
+      if (state?.userRoute && sameRoute(resolved, state.userRoute)) return ret(resolved)
+      const best = await pick(resolved, { includeCurrent: true })
+      if (best) {
+        const effort = await alignEffort(resolved, best)
+        const state = autoEntry
+        const unchanged = resolved.provider === best.provider && resolved.model === best.model
+        if (state) {
+          state.applied = { provider: best.provider, model: best.model }
+          // 记录「这次落点是怎么生效的」：controller=真写进了会话选择；session=本来就是这个；
+          // waterfall=只改了本次请求，会话里并不会留下 —— 后面判断「用户是否手选」时必须区分。
+          state.appliedVia = unchanged ? 'session' : undefined
+          state.origin ??= { provider: resolved.provider, model: resolved.model }
+        }
+        setPin(sessionId, {
+          turn,
+          provider: best.provider,
+          model: best.model,
+          ...effort === undefined ? {} : { effort },
+          origin: { provider: resolved.provider, model: resolved.model },
+          switches: 0,
+          sticky: true,
+        })
+        stats.autoPicks += 1
+        note({ kind: 'auto-pick', sessionId, turn, from: describe(resolved), to: describe(best) })
+        if (unchanged) return ret(resolved)
+        const applied = applyRoute(agent, best, effort)
+        if (state) state.appliedVia = applied
+        return ret(overrideConfig(resolved, best, effort))
+      }
+      return ret(resolved)
+    }
+
+    // 当前模型仍在冷却：请求前就避开，省掉一次注定失败的调用。
+    // 但会话的第一次请求例外（preemptOnFirstRequest=false）：见 DEFAULTS 里的说明。
+    // 唯一的例外之例外：**已知不可用**的路线（error/invalid/被禁用/厂商级拉黑）不等第一发失败，
+    // 首个请求就换走 —— 默认模型如果探测不过，新会话不该先撞一次墙。
+    const routeKnownBad = !healthy(resolved.provider, resolved.model)
+    const preemptAllowed = cfg.preemptOnFirstRequest === true || lastEffective !== undefined || routeKnownBad
+    const coolingNow = cooling(`${resolved.provider}${SEP}${resolved.model}`)
+    if (preemptAllowed && (coolingNow || routeKnownBad) && budgetLeft(sessionId, turn, auto)) {
+      const pick_ = await pick(resolved)
+      if (pick_) {
+        spend(sessionId, turn)
+        const effort = await alignEffort(resolved, pick_)
+        setPin(sessionId, {
+          turn,
+          provider: pick_.provider,
+          model: pick_.model,
+          ...effort === undefined ? {} : { effort },
+          origin: { provider: resolved.provider, model: resolved.model },
+          switches: 1,
+        })
+        const applied = applyRoute(agent, pick_, effort)
+        stats.preempted += 1
+        stats.switched += 1
+        note({
+          kind: 'preempt',
+          sessionId,
+          turn,
+          from: describe(resolved),
+          to: describe(pick_),
+          applied,
+        })
+        logger?.info?.(
+          `[model-health] failover: ${describe(resolved)} 仍在冷却，提前路由到 ${describe(pick_)}`,
+        )
+        return ret(overrideConfig(resolved, pick_, effort))
+      }
+    }
+    return ret(resolved)
+  }
+
+  const disposeError = ctx.on('agent/request-error', (payload, next) => {
+    stats.observed += 1
+    stats.errorHook += 1
+    const rawCode = String(payload?.failure?.code ?? 'UNKNOWN')
+    stats.errorCodes[rawCode] = (stats.errorCodes[rawCode] ?? 0) + 1
+    // next() 只能执行一次：下游（llm-retry）会用它的返回值决定是否重试，
+    // 重复调用会让下游跑两遍。这里用 memo 保证幂等。
+    let called = false
+    let memo
+    const once = () => {
+      if (!called) {
+        called = true
+        memo = next()
+      }
+      return memo
+    }
+    return onRequestError(payload, once).catch((error) => {
+      // failover 自身出错绝不能把请求打死：退回下游原本的结果
+      logger?.warn?.(`[model-health] failover 处理异常，已忽略: ${error?.message ?? error}`)
+      return once()
+    })
+  })
+
+  const disposeRequest = ctx.on('agent/request', (payload, next) => {
+    stats.observed += 1
+    stats.requests += 1
+    let called = false
+    let memo
+    const once = () => {
+      if (!called) {
+        called = true
+        memo = next()
+      }
+      return memo
+    }
+    return onRequest(payload, once).catch((error) => {
+      logger?.warn?.(`[model-health] failover 路由异常，已忽略: ${error?.message ?? error}`)
+      return once()
+    })
+  })
+
+  // ---- 扩展点 3：llm.stream 兜底（覆盖不走 agent 循环的模型调用）----
+  // 上下文压缩（dsh-compaction-basic）和自动审查（dsh-experimental-auto-review）都是
+  // 直接调 ctx.llm.stream()，不经过 agent/request 那两个 waterfall。
+  // 这两条路径失败同样会让任务停摆：压缩失败 → 上下文超限；审查失败 → 工具被拒。
+  // 只在「一个 chunk 都还没产出」时重试，已经吐字的绝不重放（否则摘要会拼出重复内容）。
+  // 审查请求的判定与协议校验（纯函数，放外层是为了 status() 能报出黑名单）
+  const reviewBad = new Map() // route key -> until（解析失败的黑名单）
+  // 审查熔断：连续失败说明「当前所有审查模型都不行」，此时每个工具调用再等 6~10s 只是白烧时间，
+  // 实测弱模型/免费模型轮换时会堆出成千上万次超时。熔断期内直接快速失败（仍是拒绝，不放行工具）。
+  const reviewFailureWindow = []
+  let reviewCircuitUntil = 0
+  const REVIEW_CIRCUIT_THRESHOLD = 6
+  const REVIEW_CIRCUIT_WINDOW_MS = 60_000
+  const REVIEW_CIRCUIT_COOLDOWN_MS = 60_000
+  function noteReviewFailure() {
+    const now = Date.now()
+    reviewFailureWindow.push(now)
+    while (reviewFailureWindow.length > 0 && now - reviewFailureWindow[0] > REVIEW_CIRCUIT_WINDOW_MS) reviewFailureWindow.shift()
+    if (reviewFailureWindow.length >= REVIEW_CIRCUIT_THRESHOLD && reviewCircuitUntil < now) {
+      reviewCircuitUntil = now + REVIEW_CIRCUIT_COOLDOWN_MS
+      note({ kind: 'review-circuit-open', failures: reviewFailureWindow.length })
+      logger?.warn?.(
+        `[model-health] failover: 审查连续失败 ${reviewFailureWindow.length} 次，熔断 ${Math.round(REVIEW_CIRCUIT_COOLDOWN_MS / 1000)}s（期间工具调用快速拒绝，不再等模型）`,
+      )
+    }
+  }
+  function reviewCircuitOpen() {
+    return Date.now() < reviewCircuitUntil
+  }
+  const reviewGood = [] // 「能按协议回答」的审查模型
+  const reviewLatency = new Map() // route key -> 成功审查的平均耗时（EWMA）
+  function rememberReviewGood(route, durationMs) {
+    const key = keyOf(route)
+    const at = reviewGood.indexOf(key)
+    if (at !== -1) reviewGood.splice(at, 1)
+    reviewGood.push(key)
+    while (reviewGood.length > 8) reviewGood.shift()
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      const previous = reviewLatency.get(key)
+      reviewLatency.set(key, previous === undefined ? durationMs : previous * 0.6 + durationMs * 0.4)
+    }
+  }
+  // 已验证可用的审查模型：优先复用，省掉每次工具调用的试错请求
+  function knownReviewRoute() {
+    // 先按「成功审查的平均耗时」排序：审查越快，工具调用被拖的时间越短。
+    const candidates = [...reviewGood]
+      .map((key) => ({ key, latency: reviewLatency.get(key) ?? Number.POSITIVE_INFINITY }))
+      .sort((a, b) => a.latency - b.latency)
+    for (const { key } of candidates) {
+      const [provider, model] = key.split(SEP)
+      if (!provider || !model) continue
+      if (!healthy(provider, model)) continue
+      if (reviewBlocked({ provider, model })) continue
+      if (cooling(key)) continue
+      return { provider, model }
+    }
+    return undefined
+  }
+  // 审查要快：按最近一次探测延迟挑最快且健康的模型（探测 ok 且 latency 有值）。
+  async function fastestReviewRoute(exclude) {
+    let best
+    for (const provider of ctx.llm.listProviders()) {
+      let models = []
+      try {
+        models = (await catalogOf(provider.id, { allowFetch: false })) ?? []
+      } catch {
+        continue
+      }
+      for (const model of models) {
+        const key = `${provider.id}${SEP}${model.id}`
+        if (exclude && exclude.has(key)) continue
+        // 免费模型做审查极不稳定（实测：CLIENT_ERROR / RATE_LIMIT 轮番失败，
+        // 每次失败都把工具调用拖到几秒甚至十几秒）。审查宁可用慢一点的付费模型，
+        // 也不能用会失败的免费模型 —— 它失败一次，工具就废一次。
+        if (/:free$|-free$|free$/i.test(String(model.id)) || /免费|:free|-free/i.test(String(model.name ?? ''))) continue
+        if (!healthy(provider.id, model.id)) continue
+        if (reviewBlocked({ provider: provider.id, model: model.id })) continue
+        if (cooling(key)) continue
+        const latency = latencyOf(provider.id, model.id)
+        if (!Number.isFinite(latency)) continue
+        if (!best || latency < best.latency) best = { provider: provider.id, model: model.id, latency }
+      }
+    }
+    return best
+  }
+
+  function isReviewRequest(request) {
+    return typeof request?.system === 'string' && request.system.trimStart().startsWith(REVIEW_SYSTEM_MARK)
+  }
+  function reviewBlocked(route) {
+    const until = reviewBad.get(keyOf(route))
+    if (until === undefined) return false
+    if (Date.now() < until) return true
+    reviewBad.delete(keyOf(route))
+    return false
+  }
+  function reviewLooksValid(chunks) {
+    const text = chunks
+      .filter((chunk) => chunk?.type === 'text-delta')
+      .map((chunk) => (typeof chunk.text === 'string' ? chunk.text : ''))
+      .join('')
+    let value
+    try {
+      value = JSON.parse(text)
+    } catch {
+      return false
+    }
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+    return (
+      (value.risk === 'low' || value.risk === 'medium' || value.risk === 'high') &&
+      (value.decision === 'allow' || value.decision === 'deny')
+    )
+  }
+
+  function installStreamGuard() {
+    if (typeof ctx.llm?.stream !== 'function') return () => {}
+    // 幂等：已经装过就直接返回。重复包装会让「审查请求」在每一层都被再判一次，
+    // 重试数按 2^层数 爆炸（实测 9 次工具调用堆出 3224 次超时、4GB 内存压力）。
+    if (ctx.llm.stream.__modelHealthGuard === 'stream') return () => {}
+    const original = ctx.llm.stream    // 我们装好之后可能还有别的插件（例如压缩代理 billion-context）在**更外层**再包一层。
+    // 重试时要走「当前最外层」，否则重试会绕过它的压缩/记账，等于偷偷发了一次裸请求。
+    // 但如果那层又把请求委托回我们（会再进 patched），retrying 标记让内层不再重试，
+    // 避免「重试 → 回到自己 → 再重试」的递归。
+    let retrying = false
+    // 只给「重试」用：优先走当前最外层（别的插件可能在我们之后又包了一层）。
+    const dispatchRetry = (request, rest) => {
+      const current = ctx.llm.stream
+      if (typeof current === 'function' && current !== patched) return current.call(ctx.llm, request, ...rest)
+      return original.call(ctx.llm, request, ...rest)
+    }
+
+    // [@ 2026-10-24T00:35:00+08:00 | 审查模型自动切换,协议JSON校验,工具全废 | 修复 | E:/DSH-model-health/failover.js#L1150-L1235]
+    // 自动审查（Auto 权限预设）用**当前会话模型**逐次审查工具调用，而且不会跟着会话模型切换。
+    // 两种故障会让「所有工具调用」全废：
+    //   1. 会话模型本身连不上 → 审查请求失败 → auto-review 判定 failed → 每个工具都被拒；
+    //   2. 会话模型能连上但不会输出协议 JSON（弱模型/免费模型）→ 流正常结束，
+    //      错误发生在下游 parseDecision，stream guard 的「错误码」判据完全看不到。
+    // 所以审查走一条专用通路：先挑一个健康候选（已知解析失败的模型 10 分钟内不用），
+    // 把整条流缓存到结束再做协议校验；校验不过就换模型再要一次，最多 maxReviewRetries 次。
+    // 一个候选都挑不出来、或全部失败时，把最后一次的原始结果原样交回下游 ——
+    // 错误就是错误，这里绝不替 auto-review 编一个 allow/deny。
+    async function* reviewStream(request, rest) {
+      // 熔断期内不再打任何模型：快速抛错交给 auto-review 处理（结果仍是拒绝，绝不放行）
+      if (reviewCircuitOpen()) {
+        stats.reviewCircuitSkipped += 1
+        throw new Error('model-health: review circuit open (reviewer unavailable)')
+      }
+      const first = { provider: request.provider, model: request.model }
+      const retries = Math.max(0, Number(cfg.maxReviewRetries) || 0)
+      // 首选顺序：① 已验证能按协议回答的审查模型（最稳、最省）；
+      // ② 会话自己的模型（健康且没进黑名单）；③ 目录里挑一个健康候选。
+      let route = knownReviewRoute()
+      if (route === undefined) route = await fastestReviewRoute(new Set())
+      if (route === undefined) {
+        route =
+          first.provider && first.model && healthy(first.provider, first.model) && !reviewBlocked(first)
+            ? first
+            : undefined
+      }
+      if (route === undefined) route = await pick(first)
+      if (route === undefined) {
+        // 一个候选都没有：不接管，原样交给下游
+        for await (const chunk of original.call(ctx.llm, request, ...rest)) yield chunk
+        return
+      }
+      let last = null
+      const attemptCap = Math.max(2000, Number(cfg.reviewAttemptTimeoutMs) || 12000)
+      const totalBudget = Math.max(attemptCap, Number(cfg.reviewTotalBudgetMs) || 25000)
+      const startedAt = Date.now()
+      for (let attempt = 0; attempt <= retries; attempt += 1) {
+        if (request?.signal?.aborted) break
+        const spent = Date.now() - startedAt
+        if (spent >= totalBudget) {
+          note({ kind: 'review-budget', route: describe(route), spent })
+          logger?.warn?.(`[model-health] failover: 审查总耗时 ${Math.round(spent / 1000)}s 达到预算 ${Math.round(totalBudget / 1000)}s，停止重试`)
+          break
+        }
+        const budgetLeft = Math.min(attemptCap, totalBudget - spent)
+        const attemptStartedAt = Date.now()
+        // 每次尝试独立超时：审查模型挂住时不能把工具调用一起拖死
+        const attemptSignal = AbortSignal.any([request.signal, AbortSignal.timeout(budgetLeft)].filter(Boolean))
+        // 诊断：记录 caller signal 的 abort 原因（谁、在哪一行）
+        try {
+          request.signal?.addEventListener?.('abort', () => {
+            const reason = request.signal.reason
+            diagLog('review-caller-abort', {
+              route: describe(route),
+              message: String(reason?.message ?? reason ?? ''),
+              stack: String(reason?.stack ?? '').split('\n').slice(0, 8).join(' | '),
+            })
+          }, { once: true })
+        } catch {}
+        const { reasoningEffort: _inheritedEffort, ...requestRest } = request
+        const attemptRequest = {
+          ...requestRest,
+          [REVIEW_HANDLED]: true,
+          provider: route.provider,
+          model: route.model,
+          ...(Number(cfg.reviewMaxTokens) > 0 ? { maxTokens: Math.floor(Number(cfg.reviewMaxTokens)) } : {}),
+        }
+        const chunks = []
+        let thrown = null
+        let failure = null
+        let timedOut = false
+        // 硬超时：不能只依赖 AbortSignal —— 有些适配器卡在网络读上时不看 signal，
+        // 实测出现过 40s 的挂起（最后是宿主的 caller 超时把工具杀掉的）。
+        let timer = null
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error('review attempt timeout')
+            error.code = 'REVIEW_TIMEOUT'
+            reject(error)
+          }, budgetLeft)
+        })
+        let iterator = null
+        try {
+          iterator = original.call(ctx.llm, { ...attemptRequest, signal: attemptSignal }, ...rest)[Symbol.asyncIterator]()
+          for (;;) {
+            const pending = iterator.next()
+            // 超时后这个 promise 仍可能 reject（适配器 abort）—— 必须吞掉，否则未捕获 rejection 会崩宿主
+            pending.catch(() => {})
+            const step = await Promise.race([pending, timeoutPromise])
+            if (step.done) break
+            const chunk = step.value
+            chunks.push(chunk)
+            if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') {
+              failure = chunk.reason.failure ?? {}
+              break
+            }
+          }
+        } catch (error) {
+          if (error?.code === 'REVIEW_TIMEOUT') timedOut = true
+          thrown = error
+        } finally {
+          if (timer !== null) clearTimeout(timer)
+          // 超时/中止时必须显式关掉底层流：否则被放弃的迭代器会继续挂着 HTTP 响应，
+          // 长时间跑下来就是内存往上涨（2026-10-24 05:29 的 4GB OOM 疑点之一）。
+          if (timedOut || thrown !== null) {
+            try {
+              iterator?.return?.()
+            } catch {}
+          }
+        }
+        const settled = chunks.find((chunk) => chunk?.type === 'finish')
+        if (timedOut) {
+          stats.reviewTimeouts += 1
+          note({ kind: 'review-timeout', route: describe(route), budgetMs: budgetLeft })
+          logger?.warn?.(`[model-health] failover: 审查模型 ${describe(route)} 超过 ${Math.round(budgetLeft / 1000)}s 未返回，换下一个`)
+        }
+        const usable = thrown === null && failure === null && settled?.reason?.kind === 'stop'
+        if (usable && reviewLooksValid(chunks)) {
+          const durationMs = Date.now() - attemptStartedAt
+          // 记住「能按协议回答的审查模型」：下一次审查优先用它，
+          // 避免每次都在一堆弱模型之间重新试错（实测一次工具调用会因此多花 2~3 个请求）。
+          rememberReviewGood(route, durationMs)
+          reviewFailureWindow.length = 0
+          for (const chunk of chunks) yield chunk
+          return
+        }
+        if (usable) {
+          // 流正常结束但答的不是协议 JSON —— 这是弱模型最典型的故障
+          stats.reviewParseFailures += 1
+          noteReviewFailure()
+          reviewBad.set(keyOf(route), Date.now() + cfg.reviewParseCooldownMs)
+          note({ kind: 'review-parse', route: describe(route), text: chunks.filter((c) => c?.type === 'text-delta').map((c) => c.text).join('').slice(0, 120) })
+          logger?.warn?.(`[model-health] failover: 审查模型 ${describe(route)} 返回的不是协议 JSON，换模型重试`)
+        } else {
+          noteReviewFailure()
+          // 真正的调用失败：按同一套分类记账。
+          // 关键：审查失败也是「真实调用证据」——qoder 的 model_error 这类
+          // 「探测 ok、真调不通」的候选，必须在这里被记录，否则选择器永远清不掉它们。
+          const info = failure ?? { code: thrown?.code, message: thrown?.message }
+          const verdict = timedOut ? { code: 'TIMEOUT', text: 'review attempt timeout' } : classify(info.code, info, thrown)
+          if (verdict.code !== 'ABORTED') {
+            cool(route, verdict.code)
+            // 已知码的 verdict.text 为空（classify 只给未知码填文案），所以这里必须取原始消息
+          const rawText = textOf(info, thrown)
+          const evidence = verdict.code === 'UNUSABLE' || defectEvidence(rawText)
+            if (evidence) reportRealFailure?.(route, 'UNUSABLE', verdict.text)
+            note({ kind: 'review-error', route: describe(route), code: verdict.code, evidence, text: verdict.text })
+          }
+        }
+        last = { chunks, thrown, failure }
+        if (request?.signal?.aborted) break
+        // 失败后优先换**厂商**：同一家十几个模型共用一条网关/一个账户，
+        // 实测 qoder 的 14 个模型全部 112/model_error —— 在同厂商内重试只会把预算烧光，
+        // 第一个工具调用就白白被拒。跨厂商没有候选时才退回同厂商。
+        const tried = new Set([keyOf(route)])
+        const next = (await fastestReviewRoute(tried)) ?? (await pick(route, { otherProvidersOnly: true })) ?? (await pick(route))
+        if (!next) break
+        stats.reviewRetries += 1
+        note({ kind: 'review-retry', from: describe(route), to: describe(next) })
+        logger?.warn?.(`[model-health] failover: 审查请求改用 ${describe(next)} 重试（原 ${describe(route)} 不可用）`)
+        route = next
+      }
+      if (last === null) return
+      // 全部失败：抛错就抛错，流里的错误 chunk 就原样交出去
+      if (last.thrown !== null) throw last.thrown
+      for (const chunk of last.chunks) yield chunk
+    }
+
+    const patched = function patchedStream(request, ...rest) {
+      if (request && request[REVIEW_HANDLED] === true) return original.call(ctx.llm, request, ...rest)
+      // 审查请求必须走专用通路：通用 guard 只在「流报错」时换模型，
+      // 看不到「流正常结束但内容是散文」这种把工具全部拦死的故障。
+      if (cfg.enabled !== false && cfg.reviewGuard !== false && isReviewRequest(request)) return reviewStream(request, rest)
+      // 首次调用只走我们自己下面那层：走最外层会在「别人包我们」的情况下自我递归。
+      const inner = original.call(ctx.llm, request, ...rest)
+      return (async function* guarded() {
+        let emitted = false
+        // [@ 2026-10-23T23:10:00+08:00 | stream guard漏检finish chunk错误,429不切模型 | 修复 | E:/DSH-model-health/failover.js#L1145-L1260]
+        // DSH 适配器把流级错误（含 429）封装在 finish chunk 的 reason.failure 里正常 yield，
+        // 而不是 throw。guard 原先只在 inner stream throw 时 catch，完全看不到封装在 chunk
+        // 里的错误，导致 429/额度耗尽等可切换故障不会触发 failover。
+        //
+        // 修法：迭代时检测 finish chunk 的 reason.kind === 'error'。
+        // - 如果还没 emit 过有效内容（emitted=false）：**拦截**这个 chunk 不 yield 给下游，
+        //   直接走切模型逻辑。切成功就只 yield 重试流的内容；切不成功才 yield 原始 error chunk。
+        // - 如果已经 emit 过 delta/content（emitted=true）：透传 error chunk——此时切模型等于
+        //   丢掉已生成的内容，用户不可接受。
+        try {
+          for await (const chunk of inner) {
+            // 检测 finish chunk 里的错误，在未 emit 内容时拦截
+            if (!emitted && chunk?.type === 'finish' && chunk?.reason?.kind === 'error' && !retrying && cfg.enabled !== false && !request?.signal?.aborted) {
+              const failure = chunk.reason.failure ?? {}
+              const verdict = classify(failure.code, failure, failure.cause)
+              const code = verdict.code
+              const sessionId = typeof request?.sessionId === 'string' ? request.sessionId : undefined
+              const auto = sessionId ? autoEntryFor(sessionId, undefined) !== undefined : false
+              if (routeable(code, auto) && request?.provider && request?.model && cfg.maxStreamRetries > 0) {
+                const current = { provider: request.provider, model: request.model }
+                cool(current, code)
+                if (code === 'UNUSABLE' || defectEvidence(textOf(failure))) reportRealFailure?.(current, 'UNUSABLE', textOf(failure))
+                bumpProviderFail(current.provider)
+                const providerLevel = providerLevelFailure(current.provider)
+                if (providerLevel) {
+                  stats.providerEscalations += 1
+                  note({ kind: 'provider-escalation', provider: current.provider, code })
+                  logger?.warn?.(`[model-health] ${current.provider} 连续失败（finish chunk），判定厂商级故障 → 强制跨厂商切换`)
+                }
+                const target = await pick(current, {
+                  otherProvidersOnly: CREDENTIAL_CODES.has(code) || providerLevel,
+                  petPool: petPoolForSession(request?.sessionId),
+                })
+                if (target) {
+                  const effort = await alignEffort(request, target)
+                  const { reasoningEffort: _inheritedEffort, ...requestRest } = request
+                  const nextRequest = {
+                    ...requestRest,
+                    provider: target.provider,
+                    model: target.model,
+                    ...effort === undefined ? {} : { reasoningEffort: effort },
+                  }
+                  stats.streamRetries += 1
+                  note({
+                    kind: 'stream-retry',
+                    purpose: typeof request?.purpose === 'string' ? request.purpose : null,
+                    sessionId: sessionId ?? null,
+                    code,
+                    from: describe(current),
+                    to: describe(target),
+                    source: 'finish-chunk',
+                  })
+                  logger?.warn?.(
+                    `[model-health] failover: ${typeof request?.purpose === 'string' ? request.purpose : 'stream'} 调用在 ${describe(current)} 的 finish chunk 报错（${code}），改用 ${describe(target)} 重试`,
+                  )
+                  retrying = true
+                  try {
+                    const retry = dispatchRetry(nextRequest, rest)
+                    for await (const retryChunk of retry) {
+                      emitted = true
+                      yield retryChunk
+                    }
+                  } finally {
+                    retrying = false
+                  }
+                  return // 重试流已结束，不再 yield 原始 error chunk
+                }
+              }
+              // 切不成功：透传原始 error chunk，让下游自行处理
+            }
+            emitted = true
+            yield chunk
+          }
+          return
+        } catch (error) {
+          if (emitted || cfg.enabled === false) throw error
+          if (retrying) throw error
+          if (request?.signal?.aborted) throw error
+          const verdict = classify(error?.code ?? error?.failure?.code, error, error?.failure, error?.cause)
+          const code = verdict.code
+          const sessionId = typeof request?.sessionId === 'string' ? request.sessionId : undefined
+          const auto = sessionId ? autoEntryFor(sessionId, undefined) !== undefined : false
+          if (!routeable(code, auto)) throw error
+          if (!request?.provider || !request?.model) throw error
+          const current = { provider: request.provider, model: request.model }
+          if (cfg.maxStreamRetries <= 0) throw error
+          cool(current, code)
+          if (code === 'UNUSABLE' || defectEvidence(textOf(error, error?.failure))) reportRealFailure?.(current, 'UNUSABLE', textOf(error, error?.failure))
+          // 厂商级故障升级：同一厂商连续失败到阈值后，只往**别的厂商**找目标。
+          // 否则就是在同一个坏网关上换模型，切满预算也救不回来（2026-10-23 实测）。
+          bumpProviderFail(current.provider)
+          const providerLevel = providerLevelFailure(current.provider)
+          if (providerLevel) {
+            stats.providerEscalations += 1
+            note({ kind: 'provider-escalation', provider: current.provider, code })
+            logger?.warn?.(`[model-health] ${current.provider} 连续失败，判定厂商级故障 → 强制跨厂商切换`)
+          }
+          const target = await pick(current, {
+            otherProvidersOnly: CREDENTIAL_CODES.has(code) || providerLevel,
+            petPool: petPoolForSession(request?.sessionId),
+          })
+          if (!target) throw error
+          const effort = await alignEffort(request, target)
+          const { reasoningEffort: _inheritedEffort, ...requestRest } = request
+          const nextRequest = {
+            ...requestRest,
+            provider: target.provider,
+            model: target.model,
+            ...effort === undefined ? {} : { reasoningEffort: effort },
+          }
+          stats.streamRetries += 1
+          note({
+            kind: 'stream-retry',
+            purpose: typeof request?.purpose === 'string' ? request.purpose : null,
+            sessionId: sessionId ?? null,
+            code,
+            from: describe(current),
+            to: describe(target),
+          })
+          logger?.warn?.(
+            `[model-health] failover: ${typeof request?.purpose === 'string' ? request.purpose : 'stream'} 调用在 ${describe(current)} 失败（${code}），改用 ${describe(target)} 重试`,
+          )
+          retrying = true
+          try {
+            const retry = dispatchRetry(nextRequest, rest)
+            for await (const chunk of retry) {
+              emitted = true
+              yield chunk
+            }
+          } finally {
+            retrying = false
+          }
+        }
+      })()
+    }
+    try {
+      // 打标记：自检和排障都靠它确认「补丁真的在实例上」，不用去猜
+      patched.__modelHealthGuard = 'stream'
+      ctx.llm.stream = patched
+    } catch (error) {
+      logger?.warn?.(`[model-health] failover: 无法接管 llm.stream，压缩/审查路径不受保护: ${error?.message ?? error}`)
+      return () => {}
+    }
+    return () => {
+      try {
+        if (ctx.llm.stream === patched) ctx.llm.stream = original
+      } catch {}
+    }
+  }
+
+  const disposeStreamGuard = installStreamGuard()
+
+  // ---- 扩展点 4：llm.prepareCall 兜底 ----
+  // agent-loop 的 prepareRequest() 会在「发请求之前」先调解一次 prepareCall 拿模型能力；
+  // 这一步抛错不会触发 agent/request-error（那个事件只覆盖「流已开始后的失败」），
+  // 于是配额/鉴权/限流类的错误在准备阶段就会直接把这一轮打死。
+  // 这里在准备阶段就地换一条路线重试一次，并把失败路线打进冷却，
+  // 下一步 agent/request 的抢占逻辑会正式把会话切过去，收敛后就不会再撞。
+  function installPrepareGuard() {
+    if (typeof ctx.llm?.prepareCall !== 'function') return () => {}
+    if (ctx.llm.prepareCall.__modelHealthGuard === 'prepare') return () => {}
+    const original = ctx.llm.prepareCall
+    const patched = async function patchedPrepare(config, signal, configure) {
+      try {
+        return await original.call(ctx.llm, config, signal, configure)
+      } catch (error) {
+        if (cfg.enabled === false || cfg.maxPrepareRetries <= 0) throw error
+        if (signal?.aborted || config?.signal?.aborted) throw error
+        const verdict = classify(error?.code ?? error?.failure?.code, error, error?.failure, error?.cause)
+        const code = verdict.code
+        if (!config?.provider || !config?.model) throw error
+        // 准备阶段拿不到 sessionId，无法判断该会话是否开了 Auto，
+        // 所以只用「白名单里明确可换」的错误码，不套用 Auto 的宽松策略。
+        if (!routeable(code, false)) throw error
+        const current = { provider: config.provider, model: config.model }
+        cool(current, code)
+        if (code === 'UNUSABLE') reportRealFailure?.(current, code, error?.message ?? verdict.text)
+        bumpProviderFail(current.provider)
+        const providerLevel = providerLevelFailure(current.provider)
+        if (providerLevel) {
+          stats.providerEscalations += 1
+          note({ kind: 'provider-escalation', provider: current.provider, code, stage: 'prepare' })
+          logger?.warn?.(`[model-health] ${current.provider} 连续失败，判定厂商级故障 → 强制跨厂商切换`)
+        }
+        // 准备阶段拿不到 sessionId，这里无法判断是不是桌宠会话；
+        // 即使挑到池外模型，下一层 agent/request 的 pool pin 会把它钉回池内。
+        const target = await pick(current, { otherProvidersOnly: CREDENTIAL_CODES.has(code) || providerLevel })
+        if (!target) throw error
+        const effort = await alignEffort(config, target)
+        const { reasoningEffort: _staleEffort, ...configRest } = config
+        const nextConfig = {
+          ...configRest,
+          provider: target.provider,
+          model: target.model,
+          ...effort === undefined ? {} : { reasoningEffort: effort },
+        }
+        stats.prepareRetries += 1
+        note({
+          kind: 'prepare-retry',
+          code,
+          from: describe(current),
+          to: describe(target),
+        })
+        logger?.warn?.(
+          `[model-health] failover: 准备请求时 ${describe(current)} 失败（${code}），改用 ${describe(target)} 重新准备`,
+        )
+        return await original.call(ctx.llm, nextConfig, signal, configure)
+      }
+    }
+    try {
+      patched.__modelHealthGuard = 'prepare'
+      ctx.llm.prepareCall = patched
+    } catch (error) {
+      logger?.warn?.(`[model-health] failover: 无法接管 llm.prepareCall: ${error?.message ?? error}`)
+      return () => {}
+    }
+    return () => {
+      try {
+        if (ctx.llm.prepareCall === patched) ctx.llm.prepareCall = original
+      } catch {}
+    }
+  }
+
+  const disposePrepareGuard = installPrepareGuard()
+
+  function status() {
+    const now = Date.now()
+    return {
+      enabled: cfg.enabled !== false,
+      allowCrossProvider: cfg.allowCrossProvider === true,
+      includeAuthAcrossProvider: cfg.includeAuthAcrossProvider === true,
+      maxSwitchesPerTurn: cfg.maxSwitchesPerTurn,
+      providerFailThreshold: providerThresholdOf(),
+      // 一律切换：默认开。`codes` 只在 routeAllErrors=false 时才有判定意义，
+      // 两个字段一起给出来，避免看 `codes` 以为某些码不会切。
+      routeAllErrors: cfg.routeAllErrors !== false,
+      routeAborted: cfg.routeAborted === true,
+      maxStreamRetries: cfg.maxStreamRetries,
+      maxPrepareRetries: cfg.maxPrepareRetries,
+      preemptOnFirstRequest: cfg.preemptOnFirstRequest === true,
+      cooldownMs: cfg.cooldownMs,
+      quotaCooldownMs: cfg.quotaCooldownMs,
+      codes: [...codeSet()].sort(),
+      prefer: cfg.prefer,
+      exclude: cfg.exclude,
+      // errorCodes 是嵌套对象：浅展开会把手里的活引用交出去（外部改一下就污染统计，
+      // 自检还原快照时也会跟着被改），所以单独浅拷一层。
+      stats: { ...stats, errorCodes: { ...stats.errorCodes }, recent: stats.recent.slice(0, 20) },
+      auto: {
+        maxSwitchesPerTurn: cfg.autoMaxSwitchesPerTurn,
+        sessions: [...autoMode.entries()].map(([sessionId, value]) => ({
+          sessionId,
+          since: value.since,
+          applied: value.applied ? `${value.applied.provider}/${value.applied.model}` : null,
+          // 落点是怎么生效的：controller=写进了会话选择；session=本来就是这个；waterfall=只改了当次请求
+          appliedVia: value.appliedVia ?? null,
+          // 非空表示这是子代理，Auto 继承自该会话
+          inheritedFrom: value.inheritedFrom ?? null,
+          // 非空表示 Auto 开着、但用户手选过这个模型：它是首选，失败才会被自动切换
+          userRoute: value.userRoute ? `${value.userRoute.provider}/${value.userRoute.model}` : null,
+        })),
+      },
+      // 厂商级故障计数（90s 窗）：>0 表示这个厂商刚连续失败过，下一次切换会强制跨厂商
+      providerFails: [...providerFails.entries()]
+        .filter(([, value]) => Date.now() - value.at <= PROVIDER_FAIL_WINDOW_MS)
+        .map(([provider, value]) => ({ provider, count: value.count, ageMs: Date.now() - value.at })),
+      cooldowns: [...cooldowns.entries()]
+        .filter(([, hit]) => hit.until > now)
+        .map(([key, hit]) => ({
+          route: key.replace(SEP, '/'),
+          code: hit.code,
+          count: hit.count,
+          remainingMs: hit.until - now,
+          until: hit.until,
+        }))
+        .sort((a, b) => a.remainingMs - b.remainingMs),
+      // 审查通路（Auto 权限预设）的可观测面：
+      // bad = 因为「流正常结束但不是协议 JSON」而被暂时排除的审查模型
+      review: {
+        guard: cfg.reviewGuard !== false,
+        maxRetries: Math.max(0, Number(cfg.maxReviewRetries) || 0),
+        attemptTimeoutMs: Math.max(2000, Number(cfg.reviewAttemptTimeoutMs) || 6000),
+        totalBudgetMs: Math.max(2000, Number(cfg.reviewTotalBudgetMs) || 10000),
+        maxTokens: Number(cfg.reviewMaxTokens) || 0,
+        timeouts: stats.reviewTimeouts,
+        circuitOpen: reviewCircuitOpen(),
+        circuitSkipped: stats.reviewCircuitSkipped,
+        parseFailures: stats.reviewParseFailures,
+        retries: stats.reviewRetries,
+        good: [...reviewGood].map((key) => key.replace(SEP, '/')),
+        bad: [...reviewBad.entries()]
+          .filter(([, until]) => until > now)
+          .map(([key, until]) => ({ route: key.replace(SEP, '/'), remainingMs: until - now })),
+      },
+      pins: [...pins.entries()].map(([sessionId, pin]) => ({
+        sessionId,
+        turn: pin.turn,
+        route: `${pin.provider}/${pin.model}`,
+        origin: `${pin.origin.provider}/${pin.origin.model}`,
+        switches: pin.switches,
+        // 思考档位是否跟着一起过去了：null 表示新模型不支持原档位、已回落默认
+        effort: pin.effort ?? null,
+        sticky: pin.sticky === true,
+      })),
+    }
+  }
+
+  function update(patch = {}) {
+    if (typeof patch.enabled === 'boolean') cfg.enabled = patch.enabled
+    if (typeof patch.reviewGuard === 'boolean') cfg.reviewGuard = patch.reviewGuard
+    // 一律切换 / 用户按停也切：两个方向相反的开关，都能从运行时改，不用重启。
+    if (typeof patch.routeAllErrors === 'boolean') cfg.routeAllErrors = patch.routeAllErrors
+    if (typeof patch.routeAborted === 'boolean') cfg.routeAborted = patch.routeAborted
+    if (typeof patch.allowCrossProvider === 'boolean') cfg.allowCrossProvider = patch.allowCrossProvider
+    if (typeof patch.includeAuthAcrossProvider === 'boolean') {
+      cfg.includeAuthAcrossProvider = patch.includeAuthAcrossProvider
+    }
+    if (Number.isFinite(patch.maxSwitchesPerTurn) && patch.maxSwitchesPerTurn >= 0) {
+      cfg.maxSwitchesPerTurn = Math.floor(patch.maxSwitchesPerTurn)
+    }
+    // 阈值下限 2：设成 1 等于「第一个失败就跨厂商」，会把偶发限流当成网关故障。
+    if (Number.isFinite(patch.providerFailThreshold) && patch.providerFailThreshold >= 2) {
+      cfg.providerFailThreshold = Math.floor(patch.providerFailThreshold)
+    }
+    if (Number.isFinite(patch.autoMaxSwitchesPerTurn) && patch.autoMaxSwitchesPerTurn >= 0) {
+      cfg.autoMaxSwitchesPerTurn = Math.floor(patch.autoMaxSwitchesPerTurn)
+    }
+    if (Number.isFinite(patch.cooldownMs) && patch.cooldownMs >= 0) cfg.cooldownMs = patch.cooldownMs
+    if (Number.isFinite(patch.maxStreamRetries) && patch.maxStreamRetries >= 0) {
+      cfg.maxStreamRetries = Math.floor(patch.maxStreamRetries)
+    }
+    if (Number.isFinite(patch.maxPrepareRetries) && patch.maxPrepareRetries >= 0) {
+      cfg.maxPrepareRetries = Math.floor(patch.maxPrepareRetries)
+    }
+    if (typeof patch.preemptOnFirstRequest === 'boolean') cfg.preemptOnFirstRequest = patch.preemptOnFirstRequest
+    if (Number.isFinite(patch.quotaCooldownMs) && patch.quotaCooldownMs >= 0) {
+      cfg.quotaCooldownMs = patch.quotaCooldownMs
+    }
+    if (Array.isArray(patch.codes)) cfg.codes = patch.codes.map(String)
+    if (Array.isArray(patch.prefer)) {
+      cfg.prefer = patch.prefer.map(String)
+      preferRe = compile(cfg.prefer)
+    }
+    if (Array.isArray(patch.exclude)) {
+      cfg.exclude = patch.exclude.map(String)
+      excludeRe = compile(cfg.exclude)
+    }
+    return status()
+  }
+
+  function clearCooldowns() {
+    cooldowns.clear()
+    pins.clear()
+    turnSwitches.clear()
+    userPicks.clear()
+    lastRoutes.clear()
+    return status()
+  }
+
+  // ---- 进程内自检 ----
+  // 目的：重启之后用一次 HTTP 请求确认「四个扩展点真的挂上了」，且**不产生任何模型调用**。
+  // 做法：用一个假会话对象（不是 registry 里的根 agent，因此按子代理路径走纯请求层改写）
+  // 喂一次 RATE_LIMIT 给真实的 onRequestError，看它是否回 {kind:'retry'}；
+  // 全程快照 / 还原冷却、pin、计数、recent，绝不污染线上状态。
+  async function selfTest() {
+    const report = { ok: false, checks: {}, notes: [] }
+    const check = (key, value) => {
+      report.checks[key] = value
+      return value
+    }
+
+    // 1. 依赖与目录
+    const providers = (() => {
+      try {
+        return (ctx.llm?.listProviders?.() ?? []).map((p) => p.id)
+      } catch {
+        return []
+      }
+    })()
+    check('providers', providers)
+    let catalogModels = 0
+    let healthyModels = 0
+    // 刚重启时模型目录还在异步加载，这里若立刻数会得到 0，自检就变成假阴性
+    // （重启后跑自检是标准动作，不能因为 1~3 秒的竞态就报失败）。
+    // 所以目录为空时重试几次，最多约 5 秒。
+    let catalogWaited = 0
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      catalogModels = 0
+      healthyModels = 0
+      const failures = []
+      for (const id of providers) {
+        try {
+          const list = (await catalogOf(id, { allowFetch: false })) ?? []
+          catalogModels += list.length
+          healthyModels += list.filter((m) => healthy(id, m.id)).length
+        } catch (error) {
+          failures.push(`catalog ${id}: ${error?.message ?? error}`)
+        }
+      }
+      if (catalogModels > 0) {
+        for (const line of failures) report.notes.push(line)
+        break
+      }
+      if (attempt === 3) {
+        for (const line of failures) report.notes.push(line)
+        break
+      }
+      catalogWaited += 1200
+      await new Promise((resolve) => setTimeout(resolve, 1200))
+    }
+    if (catalogWaited > 0) report.notes.push(`模型目录尚未加载完成，等待了 ${catalogWaited}ms`)
+    check('catalogModels', catalogModels)
+    check('healthyModels', healthyModels)
+
+    // 2. 补丁是否在实例上
+    check('streamPatched', ctx.llm?.stream?.__modelHealthGuard === 'stream')
+    check('preparePatched', ctx.llm?.prepareCall?.__modelHealthGuard === 'prepare')
+
+    // 3. 真跑一次握手（全部状态事后还原）
+    const route = routeOfFirstHealthy() ?? (providers[0] ? { provider: providers[0], model: '' } : undefined)
+    if (!route || !route.model) {
+      report.notes.push('没有可用的健康模型，跳过握手')
+      report.ok =
+        report.checks.streamPatched === true &&
+        report.checks.preparePatched === true &&
+        report.checks.catalogModels > 0
+      return report
+    }
+    const probeId = `__model_health_selftest__${Date.now()}`
+    const turn = 1
+    const routeKey = keyOf(route)
+    const turnKey = `${probeId}${SEP}${turn}`
+    const snapshot = {
+      cooldown: cooldowns.get(routeKey),
+      pin: pins.get(probeId),
+      turn: turnSwitches.get(turnKey),
+      stats: { ...stats, errorCodes: { ...stats.errorCodes }, recent: undefined },
+      recentLength: stats.recent.length,
+    }
+    let outcome
+    try {
+      const agent = {
+        session: { id: probeId, requestHeader: () => ({ config: { provider: route.provider, model: route.model } }) },
+        options: { provider: route.provider, model: route.model },
+      }
+      outcome = await onRequestError(
+        { agent, turn, step: 1, provider: route.provider, failure: { code: 'RATE_LIMIT' }, signal: { aborted: false } },
+        async () => undefined,
+      )
+    } catch (error) {
+      report.notes.push(`握手抛错: ${error?.message ?? error}`)
+    } finally {
+      if (snapshot.cooldown === undefined) cooldowns.delete(routeKey)
+      else cooldowns.set(routeKey, snapshot.cooldown)
+      if (snapshot.pin === undefined) pins.delete(probeId)
+      else pins.set(probeId, snapshot.pin)
+      if (snapshot.turn === undefined) turnSwitches.delete(turnKey)
+      else turnSwitches.set(turnKey, snapshot.turn)
+      for (const key of Object.keys(snapshot.stats)) {
+        if (key === 'startedAt' || key === 'recent') continue
+        stats[key] = snapshot.stats[key]
+      }
+      if (stats.recent.length > snapshot.recentLength) stats.recent.length = snapshot.recentLength
+    }
+    check('handshake', outcome?.kind ?? null)
+    check('switchedTo', outcome?.kind === 'retry' ? 'ok' : 'no-switch')
+
+    report.ok =
+      report.checks.streamPatched === true &&
+      report.checks.preparePatched === true &&
+      report.checks.catalogModels > 0 &&
+      report.checks.healthyModels > 0 &&
+      report.checks.handshake === 'retry'
+    return report
+  }
+
+  // 自检用：挑第一条已知健康、且不在冷却里的路线
+  function routeOfFirstHealthy() {
+    const providers = (() => {
+      try {
+        return (ctx.llm?.listProviders?.() ?? []).map((p) => p.id)
+      } catch {
+        return []
+      }
+    })()
+    for (const provider of providers) {
+      const models = currentState()?.providers?.[provider]?.models ?? {}
+      for (const modelId of Object.keys(models)) {
+        if (!healthy(provider, modelId)) continue
+        if (cooling(`${provider}${SEP}${modelId}`)) continue
+        return { provider, model: modelId }
+      }
+    }
+    return undefined
+  }
+
+  function dispose() {
+    try {
+      disposeError?.()
+    } catch {}
+    try {
+      disposeRequest?.()
+    } catch {}
+    try {
+      disposeStreamGuard?.()
+    } catch {}
+    try {
+      disposePrepareGuard?.()
+    } catch {}
+  }
+
+  logger?.info?.(
+    `[model-health] failover ${cfg.enabled === false ? '未启用' : '已启用'}（${cfg.allowCrossProvider ? '允许跨厂商' : '仅同厂商'}，失败类别 ${codeSet().size} 种）`,
+  )
+
+  return { status, update, clearCooldowns, setAuto, isAuto, dispose, selfTest, config: cfg }
+}

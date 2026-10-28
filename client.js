@@ -25,7 +25,7 @@ window.__ModuleLoader__.load({
         petSubtitle: '桌宠工作区里的对话和轮末判断都跑在这几个模型上，和上面的主工作区池分开',
         petCount: '已选 {n} 个 · 当前可用 {ok} 个',
         petRule:
-          '检测通过的模型会自动出现在这里；开关默认关闭，打开才会进池；下次检测不连通的会自动移出',
+          '检测通过的模型会自动出现在这里；开关默认关闭，打开才会进池；下次检测不连通的会自动移出；桌宠工作区里的会话只跑这里打开的模型（主工作区不受影响）',
         petEmpty: '还没有检测通过的模型：先点上方「一键检测」，通过的模型会自动出现在这里',
         petSaved: '已保存：桌宠池 {n} 个模型',
         petOn: '已在这个池子里，点一下移出',
@@ -84,7 +84,7 @@ window.__ModuleLoader__.load({
         petSubtitle: 'Talks and end-of-turn reviews inside the pet workspace run on these models, separate from the main pool above',
         petCount: '{n} selected · {ok} available now',
         petRule:
-          'Models that pass a test show up here automatically; switches start off — turn one on to put it in the pool. Models that fail the next test are removed.',
+          'Models that pass a test show up here automatically; switches start off — turn one on to put it in the pool. Models that fail the next test are removed. Sessions in the pet workspace only run the models switched on here (the main workspace is unaffected).',
         petEmpty: 'No model has passed a test yet: run “Test all” above, passing models show up here automatically',
         petSaved: 'Saved: {n} models in the pet pool',
         petOn: 'In the pool — click to remove',
