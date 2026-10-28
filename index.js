@@ -1289,6 +1289,33 @@ export function apply(ctx, entryConfig = {}) {
         }),
       })
 
+      // [@ 2026-10-29T01:02:00+08:00 | 桌宠会话判定接口,强制Auto与常锁选择器 | 项目 | E:/DSH-model-health/index.js#L1292-L1325 | 关联:failover.js#L575-L615]
+      // 前端要按会话决定「自动」能不能关、官方选择器锁不锁，所以得知道这个会话是不是桌宠工作区的。
+      // 判定口径与 failover 的 petScopeOf 完全一致：session.header.cwd === 桌宠工作区路径。
+      ctx.webServer.register({
+        kind: 'exact',
+        path: `${API_BASE}/pet-scope`,
+        handler: guard(async (req, res) => {
+          const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+          const sessionId = url.searchParams.get('sessionId') ?? ''
+          let workspace = ''
+          try {
+            const raw = await readFile(join(homedir(), '.dsh', 'pet', 'state.json'), 'utf8')
+            workspace = String(JSON.parse(raw)?.workspace ?? '')
+          } catch {
+            // 没装桌宠/没配工作区：所有会话都不是桌宠会话
+          }
+          let cwd = ''
+          try {
+            const session = sessionId ? await ctx.sessions?.get?.(sessionId) : undefined
+            cwd = String(session?.header?.cwd ?? '')
+          } catch {}
+          const norm = (value) => String(value).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+          const pet = Boolean(workspace && cwd && norm(cwd) === norm(workspace))
+          json(res, 200, { pet, workspace, cwd })
+        }),
+      })
+
       // 只读诊断：报告关键服务在当前宿主里是否注册
       // [@ 2026-10-22T02:57:00+08:00 | failover状态路由,GET读/POST调 | 项目 | E:/DSH-model-health/index.js#L1128-L1150 | 关联:failover.js#L1]
       // GET  → 当前开关/失败类别/冷却表/最近切换记录

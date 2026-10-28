@@ -21,6 +21,8 @@ window.__ModuleLoader__.load({
         autoOnHint: '自动换模型已开启：当前模型限流、额度耗尽、超时或调用失败时，会自动切到下一个可用模型并继续执行',
         autoOffHint: '点一下开启自动换模型：任何一个模型出问题（限流/额度耗尽/超时/调用失败）都自动切到可用的那个，任务不中断',
         autoLockHint: '自动模式已开启：模型由插件接管，关闭「自动」后才能手动选择模型',
+        autoForcedHint:
+          '桌宠工作区的会话固定由「桌宠模型」池接管：自动换模型不能关闭、模型选择器已锁；要换模型请去「模型健康 → 桌宠模型」改开关',
         petTitle: '桌宠模型',
         petSubtitle: '桌宠工作区里的对话和轮末判断都跑在这几个模型上，和上面的主工作区池分开',
         petCount: '已选 {n} 个 · 当前可用 {ok} 个',
@@ -80,6 +82,8 @@ window.__ModuleLoader__.load({
         autoOnHint: 'Auto model switching is on: when the current model is rate limited, out of quota, times out or fails, it falls over to the next healthy model and keeps the task running',
         autoOffHint: 'Click to turn on auto model switching: any model problem (rate limit, quota, timeout, call failure) falls over to a working model so the task never stalls',
         autoLockHint: 'Auto mode is on: the model is managed for you. Turn Auto off to pick a model manually',
+        autoForcedHint:
+          'Sessions in the pet workspace are always driven by the pet model pool: auto switching cannot be turned off and the picker is locked. Change models under Model Health → Pet models.',
         petTitle: 'Pet models',
         petSubtitle: 'Talks and end-of-turn reviews inside the pet workspace run on these models, separate from the main pool above',
         petCount: '{n} selected · {ok} available now',
@@ -697,15 +701,24 @@ window.__ModuleLoader__.load({
         ownerProps.session?.id ??
         ownerProps.ownerSessionId
       const [enabled, setEnabled] = useState(false)
+      // 桌宠工作区的会话：Auto 由插件强制接管，按钮不可关、官方选择器常锁
+      const [petSession, setPetSession] = useState(false)
       const [busy, setBusy] = useState(false)
 
       useEffect(() => {
         if (!sessionId) return undefined
         let alive = true
         const read = () => {
-          request('/auto-mode?sessionId=' + encodeURIComponent(String(sessionId)))
+          const q = encodeURIComponent(String(sessionId))
+          request('/auto-mode?sessionId=' + q)
             .then((payload) => {
               if (alive) setEnabled(payload?.enabled === true)
+            })
+            .catch(() => {})
+          // 这个会话是不是桌宠工作区的：决定下面按钮能不能关、选择器锁不锁
+          request('/pet-scope?sessionId=' + q)
+            .then((payload) => {
+              if (alive) setPetSession(payload?.pet === true)
             })
             .catch(() => {})
         }
@@ -756,7 +769,9 @@ window.__ModuleLoader__.load({
       // 官方选择器不是我们的组件，只能在 DOM 上锁：pointer-events + aria-disabled + title 提示，
       // 并在捕获阶段拦掉 mousedown/click（键盘/程序触发也一并挡住）。
       useEffect(() => {
-        const hint = typeof t === 'function' ? t('autoLockHint') : 'Auto 模式已开启'
+        const hint = typeof t === 'function' ? t(petSession ? 'autoForcedHint' : 'autoLockHint') : 'Auto 模式已开启'
+        // 桌宠工作区的会话常锁：即使 Auto 被关掉也不解锁（模型来源只能是桌宠池）
+        const locked = enabled || petSession
         // [@ 2026-10-29T00:58:00+08:00 | 选择器定位改槽位容器,按钮非button | 修复 | E:/DSH-model-health/client.js#L723-L734]
         // 两条实测教训：
         //   1) 旧代码优先找 .wq12jW_trigger —— 该类名在当前构建里已不存在（asar 0 命中），锁静默失效；
@@ -782,7 +797,7 @@ window.__ModuleLoader__.load({
         const sync = () => {
           const trigger = findTrigger()
           if (!trigger) return
-          if (!enabled) {
+          if (!locked) {
             unlock(trigger)
             return
           }
@@ -795,7 +810,7 @@ window.__ModuleLoader__.load({
           trigger.style.cursor = 'not-allowed'
         }
         const block = (event) => {
-          if (!enabled) return
+          if (!locked) return
           const trigger = findTrigger()
           if (!trigger) return
           if (trigger === event.target || trigger.contains(event.target)) {
@@ -804,7 +819,7 @@ window.__ModuleLoader__.load({
           }
         }
         sync()
-        if (!enabled) return undefined
+        if (!locked) return undefined
         document.addEventListener('mousedown', block, true)
         document.addEventListener('click', block, true)
         const timer = setInterval(sync, 1500)
@@ -814,7 +829,7 @@ window.__ModuleLoader__.load({
           clearInterval(timer)
           unlock(findTrigger())
         }
-      }, [enabled])
+      }, [enabled, petSession])
 
       if (!sessionId) return null
       return h(
@@ -822,10 +837,10 @@ window.__ModuleLoader__.load({
         {
           type: 'button',
           className: 'mh-auto-model',
-          'aria-pressed': enabled ? 'true' : 'false',
-          title: enabled ? t('autoOnHint') : t('autoOffHint'),
-          disabled: busy,
-          onClick: toggle,
+            'aria-pressed': enabled || petSession ? 'true' : 'false',
+            title: petSession ? t('autoForcedHint') : enabled ? t('autoOnHint') : t('autoOffHint'),
+            disabled: busy || petSession,
+            onClick: toggle,
         },
         h('span', { className: 'mh-auto-dot' }),
         t('autoLabel'),
