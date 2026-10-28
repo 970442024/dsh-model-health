@@ -630,6 +630,12 @@ export function createFailover(ctx, deps = {}) {
   function petPoolForSession(sessionId) {
     return typeof sessionId === 'string' && petSessions.has(sessionId) ? petPoolOf() : undefined
   }
+  // 给 HTTP 层用：这个会话在最近的请求里被判定为桌宠工作区。
+  // 为什么不用 ctx.sessions 查 cwd：inject 里没有 sessions，ctx.get('sessions') 也取不到，
+  // 而 failover 每个请求都真实拿到过 agent.session.header.cwd —— 这就是现成的权威事实。
+  function isPetSession(sessionId) {
+    return typeof sessionId === 'string' && petSessions.has(sessionId)
+  }
 
   function score(candidate, current, latencyOf) {    let value = 0
     if (candidate.provider === current.provider) value += 1000 // 同厂商优先：凭证/计费/合规都不变
@@ -2165,5 +2171,5 @@ export function createFailover(ctx, deps = {}) {
     `[model-health] failover ${cfg.enabled === false ? '未启用' : '已启用'}（${cfg.allowCrossProvider ? '允许跨厂商' : '仅同厂商'}，失败类别 ${codeSet().size} 种）`,
   )
 
-  return { status, update, clearCooldowns, setAuto, isAuto, dispose, selfTest, config: cfg }
+  return { status, update, clearCooldowns, setAuto, isAuto, isPetSession, dispose, selfTest, config: cfg }
 }

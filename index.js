@@ -20,7 +20,11 @@ function createUserMessage(input) {
 }
 
 export const name = 'model-health'
-export const inject = ['llm', 'webServer']
+// [@ 2026-10-29T01:14:00+08:00 | inject加sessions,按会话判定桌宠工作区 | 修复 | E:/DSH-model-health/index.js#L23]
+// sessions 由 session-controller 用 rootCtx.reflect.provide("sessions", ...) 提供（宿主核心服务）。
+// 不声明就拿不到：cordis 的 ctx.get 受 fiber 的 inject 隔离限制，实测返回 undefined。
+// 用途只有一个：/pet-scope 按 session.header.cwd 判定「这个会话是不是桌宠工作区的」。
+export const inject = ['llm', 'webServer', 'sessions']
 
 const DEFAULTS = {
   autoTestOnSession: true,
@@ -1319,10 +1323,14 @@ export function apply(ctx, entryConfig = {}) {
             cwd = String(session?.header?.cwd ?? '')
           } catch {}
           const norm = (value) => String(value).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-          const pet = Boolean(workspace && cwd && norm(cwd) === norm(workspace))
-          // hadSessions / hadSession 是排障字段：false 就说明是「拿不到服务」或「查不到会话」，
-          // 不用再去猜是不是路径没对上。
-          json(res, 200, { pet, workspace, cwd, hadSessions, hadSession })
+          // 两条来源取并集：
+          //   ① 能拿到会话时按 cwd 比对（新会话在第一条消息前也算数）；
+          //   ② failover 在每次请求里都真实拿到过 cwd，它记的标记表最权威（取不到 sessions 时靠它）。
+          const byCwd = Boolean(workspace && cwd && norm(cwd) === norm(workspace))
+          const byRequest = Boolean(failover?.isPetSession?.(sessionId))
+          const pet = byCwd || byRequest
+          // hadSessions / hadSession / byRequest 是排障字段，报障时看这几个就知道卡在哪一步
+          json(res, 200, { pet, workspace, cwd, hadSessions, hadSession, byCwd, byRequest })
         }),
       })
 
