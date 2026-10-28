@@ -702,13 +702,36 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!sessionId) return undefined
         let alive = true
-        request('/auto-mode?sessionId=' + encodeURIComponent(String(sessionId)))
-          .then((payload) => {
-            if (alive) setEnabled(payload?.enabled === true)
-          })
-          .catch(() => {})
+        const read = () => {
+          request('/auto-mode?sessionId=' + encodeURIComponent(String(sessionId)))
+            .then((payload) => {
+              if (alive) setEnabled(payload?.enabled === true)
+            })
+            .catch(() => {})
+        }
+        read()
+        // [@ 2026-10-29T00:52:00+08:00 | Auto状态轮询,桌宠会话强制开启UI不同步 | 修复 | E:/DSH-model-health/client.js#L690-L715]
+        // 服务端会把桌宠工作区的会话强制置为 Auto（failover 里的 pool pin），
+        // 只在挂载时读一次的话按钮会一直显示「关」、下面那条锁选择器的规则也不会触发。
+        // 所以补一个轻量轮询（4s，页面隐藏时跳过）+ 回到窗口时立刻刷新。
+        const timer = setInterval(() => {
+          try {
+            if (document.visibilityState === 'hidden') return
+          } catch {}
+          read()
+        }, 4000)
+        const onVisible = () => read()
+        try {
+          document.addEventListener('visibilitychange', onVisible)
+          window.addEventListener('focus', onVisible)
+        } catch {}
         return () => {
           alive = false
+          clearInterval(timer)
+          try {
+            document.removeEventListener('visibilitychange', onVisible)
+            window.removeEventListener('focus', onVisible)
+          } catch {}
         }
       }, [sessionId])
 
@@ -734,8 +757,16 @@ window.__ModuleLoader__.load({
       // 并在捕获阶段拦掉 mousedown/click（键盘/程序触发也一并挡住）。
       useEffect(() => {
         const hint = typeof t === 'function' ? t('autoLockHint') : 'Auto 模式已开启'
+        // [@ 2026-10-29T00:58:00+08:00 | 选择器定位改槽位容器,按钮非button | 修复 | E:/DSH-model-health/client.js#L723-L734]
+        // 两条实测教训：
+        //   1) 旧代码优先找 .wq12jW_trigger —— 该类名在当前构建里已不存在（asar 0 命中），锁静默失效；
+        //   2) 选择器触发器不一定是 <button>（客户端信标的全局扫描里就没有它），所以按槽位容器锁最稳：
+        //      pointer-events 会被子元素继承，元素类型无关。
         const findTrigger = () =>
-          document.querySelector('.wq12jW_trigger') || document.querySelector('[aria-label^="选择模型"]')
+          document.querySelector('[data-slot="conversation.input.model"]') ||
+          document.querySelector('[data-slot="conversation.input.model"] button') ||
+          document.querySelector('[aria-label*="选择模型"]') ||
+          document.querySelector('[aria-label^="模型"]')
         const unlock = (trigger) => {
           if (!trigger) return
           trigger.removeAttribute('aria-disabled')
@@ -894,6 +925,18 @@ window.__ModuleLoader__.load({
                 })(),
                 bar: describeBar(),
                 probe: probeModelPicker(),
+                // 锁的落地情况：下回报障时直接看这三项，不用再猜选择器有没有命中
+                lock: (() => {
+                  try {
+                    return {
+                      slotEl: Boolean(document.querySelector('[data-slot="conversation.input.model"]')),
+                      ariaEl: Boolean(document.querySelector('[aria-label*="选择模型"]')),
+                      locked: Boolean(document.querySelector('[data-mh-locked="1"]')),
+                    }
+                  } catch {
+                    return null
+                  }
+                })(),
                 screen: screenText(),
               }),
             }).catch(() => {})
