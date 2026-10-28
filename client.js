@@ -777,11 +777,29 @@ window.__ModuleLoader__.load({
         //   1) 旧代码优先找 .wq12jW_trigger —— 该类名在当前构建里已不存在（asar 0 命中），锁静默失效；
         //   2) 选择器触发器不一定是 <button>（客户端信标的全局扫描里就没有它），所以按槽位容器锁最稳：
         //      pointer-events 会被子元素继承，元素类型无关。
-        const findTrigger = () =>
-          document.querySelector('[data-slot="conversation.input.model"]') ||
-          document.querySelector('[data-slot="conversation.input.model"] button') ||
-          document.querySelector('[aria-label*="选择模型"]') ||
-          document.querySelector('[aria-label^="模型"]')
+        const findTrigger = () => {
+          const direct =
+            document.querySelector('[data-slot="conversation.input.model"]') ||
+            document.querySelector('[data-slot="conversation.input.model"] button') ||
+            document.querySelector('[aria-label*="选择模型"]')
+          if (direct) return direct
+          // 兜底：不依赖槽位名/哈希类名，直接从我们自己按钮所在的工具条里找「模型」那个控件。
+          // 宿主不同版本对这块的名字改过好几次（旧类名 wq12jW_trigger 已消失），
+          // 但「它和我们的按钮在同一行」这一点是稳定的。
+          try {
+            let node = document.querySelector('.mh-auto-model')?.parentElement
+            for (let depth = 0; depth < 4 && node; depth += 1, node = node.parentElement) {
+              const hit = Array.from(
+                node.querySelectorAll('[aria-label],[aria-haspopup],[role="button"],button'),
+              ).find((el) => {
+                const label = el.getAttribute('aria-label') || ''
+                return /选择模型/.test(label) && !el.classList.contains('mh-auto-model')
+              })
+              if (hit) return hit
+            }
+          } catch {}
+          return null
+        }
         const unlock = (trigger) => {
           if (!trigger) return
           trigger.removeAttribute('aria-disabled')
