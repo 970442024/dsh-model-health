@@ -718,7 +718,12 @@ window.__ModuleLoader__.load({
           // 这个会话是不是桌宠工作区的：决定下面按钮能不能关、选择器锁不锁
           request('/pet-scope?sessionId=' + q)
             .then((payload) => {
-              if (alive) setPetSession(payload?.pet === true)
+              if (!alive) return
+              setPetSession(payload?.pet === true)
+              // 排障：把这个判定结果留给信标，报「还是能手动关」时一眼看出是服务没取到、会话没查到、还是路径没对上
+              try {
+                window.__MH_PET_SCOPE__ = payload
+              } catch {}
             })
             .catch(() => {})
         }
@@ -971,6 +976,14 @@ window.__ModuleLoader__.load({
                   }
                 })(),
                 screen: screenText(),
+                // 上一次 /pet-scope 的结果（pet / workspace / cwd / hadSessions / hadSession）
+                scope: (() => {
+                  try {
+                    return window.__MH_PET_SCOPE__ ?? null
+                  } catch {
+                    return null
+                  }
+                })(),
               }),
             }).catch(() => {})
           } catch {}

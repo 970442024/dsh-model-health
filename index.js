@@ -1306,13 +1306,23 @@ export function apply(ctx, entryConfig = {}) {
             // 没装桌宠/没配工作区：所有会话都不是桌宠会话
           }
           let cwd = ''
+          let hadSessions = false
+          let hadSession = false
           try {
-            const session = sessionId ? await ctx.sessions?.get?.(sessionId) : undefined
+            // inject 里没有 sessions（加进去等于扩大依赖面），用 ctx.get 取可选服务；
+            // 服务名就是 sessions —— 与 E:/DSH-pet/index.js#L21 的 inject 一致。
+            const sessions =
+              ctx.sessions ?? (typeof ctx.get === 'function' ? ctx.get('sessions') : undefined)
+            hadSessions = Boolean(sessions?.get)
+            const session = sessionId && sessions?.get ? await sessions.get(sessionId) : undefined
+            hadSession = Boolean(session)
             cwd = String(session?.header?.cwd ?? '')
           } catch {}
           const norm = (value) => String(value).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
           const pet = Boolean(workspace && cwd && norm(cwd) === norm(workspace))
-          json(res, 200, { pet, workspace, cwd })
+          // hadSessions / hadSession 是排障字段：false 就说明是「拿不到服务」或「查不到会话」，
+          // 不用再去猜是不是路径没对上。
+          json(res, 200, { pet, workspace, cwd, hadSessions, hadSession })
         }),
       })
 
@@ -1583,6 +1593,7 @@ export function apply(ctx, entryConfig = {}) {
                   // 选择器锁的落地情况（客户端算好发上来，这里只透传）：
                   // 报「按钮亮了但选择器没锁」时，看这三项就知道是没找到槽位还是找到了没锁上。
                   lock: detail.lock && typeof detail.lock === 'object' ? detail.lock : null,
+                  scope: detail.scope && typeof detail.scope === 'object' ? detail.scope : null,
                 }
               : {}),
           }
