@@ -1580,6 +1580,9 @@ export function apply(ctx, entryConfig = {}) {
                   bar: Array.isArray(detail.bar) ? detail.bar.slice(0, 16) : null,
                   probe: Array.isArray(detail.probe) ? detail.probe.slice(0, 40) : null,
                   screen: typeof detail.screen === 'string' ? detail.screen.slice(0, 240) : null,
+                  // 选择器锁的落地情况（客户端算好发上来，这里只透传）：
+                  // 报「按钮亮了但选择器没锁」时，看这三项就知道是没找到槽位还是找到了没锁上。
+                  lock: detail.lock && typeof detail.lock === 'object' ? detail.lock : null,
                 }
               : {}),
           }
