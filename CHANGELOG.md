@@ -24,7 +24,8 @@ The release that turns a private deployment helper into a general-purpose plugin
 - **Integration contract** (`lib/contract.js`, `docs/API.md`). One protocol,
   three transports: in-process `ctx.modelHealth`, HTTP `/api/model-health/v1/*`,
   and an OpenAI-compatible bridge at `/api/model-health/bridge/v1`. The protocol
-  is self-describing via `GET /v1/manifest`.
+  is self-describing via `GET /v1/manifest`; `GET /v1/status` reports whether the
+  in-process service was actually registered and reads back as the same instance.
 - **Network recovery** (`lib/net-probe.js`). When a turn fails because the link
   is down, the plugin waits and probes with a plain TCP connect (zero tokens)
   instead of re-sending into a dead network, then resumes once the link is back.
@@ -35,7 +36,7 @@ The release that turns a private deployment helper into a general-purpose plugin
   `throttleBackoffMs`. Slow or serial-only gateways are now configured, not
   special-cased in code.
 - Sensitive-information scan (`tools/sensitive-scan.mjs`) and an offline test
-  suite (`node --test "test/*.test.mjs"`, 59 checks) that also pins the
+  suite (`node --test "test/*.test.mjs"`, 60 checks) that also pins the
   architecture decisions.
 
 ### Changed

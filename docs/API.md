@@ -77,6 +77,30 @@ export function apply(ctx) {
 
 协议自描述。**建议所有接入方先读它**，这样版本升级不需要你改代码。
 
+### 3.1.1 `GET /status`
+
+运行快照，适合做健康探针：
+
+```json
+{
+  "ok": true,
+  "protocol": "dsh.model-health/1",
+  "version": "0.2.0",
+  "service": { "name": "modelHealth", "provided": true, "sameInstance": true, "error": null },
+  "progress": { "active": false, "total": 0, "done": 0, "phase": "idle" },
+  "running": false,
+  "catalog": { "providers": 27, "models": 256 },
+  "failover": { "enabled": true, "switched": 0 },
+  "autoContinue": { "enabled": true },
+  "pools": [{ "name": "session", "count": 4 }],
+  "bridge": { "enabled": true }
+}
+```
+
+`service` 是进程内契约的运行时自证：`provided` 表示 `ctx.provide('modelHealth')` 调用成功，
+`sameInstance` 表示 `ctx.get('modelHealth')` 读回的就是同一个对象（其它插件 `inject` 拿到的也是它）。
+两项都为 `true` 才说明 `inject: ['modelHealth']` 可用；`provided:false` 时 `error` 会写明原因。
+
 ### 3.2 `GET /models?pool=&healthy=1`
 
 返回每一行：

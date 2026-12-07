@@ -3340,6 +3340,9 @@ export function apply(ctx, entryConfig = {}) {
     return { ok: true, route, recorded: 'success' }
   }
 
+  // 进程内契约的运行时自证（在 /v1/status 的 service 字段里回读）
+  let contractSelfCheck = { provided: false, sameInstance: false, error: null }
+
   ctx.effect(() => {
     const dispose = ctx.webServer.register({
       kind: 'prefix',
@@ -3357,6 +3360,9 @@ export function apply(ctx, entryConfig = {}) {
             ok: true,
             protocol: PROTOCOL,
             version: PLUGIN_VERSION,
+            // 进程内契约的落地自证：provide 调用成功 + ctx.get 读回同一实例。
+            // 其它插件 inject: ['modelHealth'] 能不能拿到，取决于这两项。
+            service: { name: 'modelHealth', ...contractSelfCheck },
             progress: { ...progress },
             running: Boolean(running),
             lastRunAt: state.lastRunAt,
@@ -3514,9 +3520,20 @@ export function apply(ctx, entryConfig = {}) {
         bridge: () => ({ ok: true, enabled: settings.bridge?.enabled !== false, pool: settings.bridge?.pool ?? '' }),
       })
       ctx.provide('modelHealth', api)
-      ctx.logger?.info?.('model-health: 已提供 ctx.modelHealth（v' + PLUGIN_VERSION + '）')
+      const readBack = (() => {
+        try {
+          return ctx.get('modelHealth')
+        } catch (error) {
+          return { __error: String(error?.message ?? error) }
+        }
+      })()
+      contractSelfCheck = readBack?.__error
+        ? { provided: true, sameInstance: false, error: readBack.__error }
+        : { provided: true, sameInstance: readBack === api, error: null }
+      ctx.logger?.info?.('model-health: 已提供 ctx.modelHealth（v' + PLUGIN_VERSION + '，回读同一实例：' + contractSelfCheck.sameInstance + '）')
     }
   } catch (error) {
+    contractSelfCheck = { provided: false, sameInstance: false, error: String(error?.message ?? error) }
     ctx.logger?.warn?.('model-health: ctx.provide(modelHealth) 失败：' + String(error?.message ?? error))
   }
 
