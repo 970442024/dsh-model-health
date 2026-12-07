@@ -121,6 +121,21 @@ test('provider-specific probing is configuration, not vendor names', () => {
   assert.equal(/providerId === '(?!string')/.test(text), false, 'no vendor id may be compared to a provider id')
 })
 
+test('the seat beacon keeps reporting after the first paint', () => {
+  const text = code('client.js')
+  // mount/t3/t12 alone miss "the plugin mounted before a session existed", which
+  // leaves the beacon saying dom:false even though the toggle renders fine later.
+  assert.ok(text.includes("reportSeat('poll')"), 'beacon must re-report once the UI changes')
+  assert.ok(text.includes("phase === 'poll'"), 'polling must be distinguishable from the timed phases')
+  assert.ok(text.includes('seatSignature'), 'polling writes only when the visible state changed')
+})
+
+test('inherited Auto records are pruned so state.json cannot grow forever', () => {
+  const text = code('failover.js')
+  assert.ok(text.includes('MAX_AUTO_ENTRIES'), 'Auto records need an upper bound')
+  assert.ok(/30 \* 24 \* 60 \* 60 \* 1000/.test(text), 'stale Auto records must expire')
+})
+
 test('no shipped source contains an absolute drive path or credential literal', () => {
   const files = ['index.js', 'failover.js', 'auto-continue.js', 'client.js', 'cordis.patch.yml']
   for (const name of files) {

@@ -1552,7 +1552,33 @@ window.__ModuleLoader__.load({
             return null
           }
         }
+        // 只在 mount / t3 / t12 上报会漏掉一个很常见的情况：插件挂载时还没打开会话，
+        // 用户之后才点进会话，按钮才真正渲染出来 —— beacon 却一直停在 dom:false，
+        // 看着像「按钮没挂上」。所以补一路「状态真的变了才写盘」的低频轮询。
+        let seatSig = ''
+        const seatSignature = () => {
+          try {
+            const el = document.querySelector('.mh-auto-model')
+            const rect = el ? el.getBoundingClientRect() : null
+            return [
+              window.__MODEL_HEALTH_AUTO_SEAT__ ?? 'unset',
+              el ? 'mounted' : 'absent',
+              el?.getAttribute('aria-pressed') ?? '-',
+              document.querySelector('[data-mh-locked="1"]') ? 'locked' : 'free',
+              rect ? `${Math.round(rect.width)}x${Math.round(rect.height)}@${Math.round(rect.x)}` : '-',
+            ].join('|')
+          } catch {
+            return ''
+          }
+        }
         const reportSeat = (phase) => {
+          let sig = ''
+          try {
+            sig = seatSignature()
+          } catch {}
+          // 轮询只在可见状态变化时写：既不漏「后来才渲染出来」，也不每 5 秒刷一次文件
+          if (phase === 'poll' && (!sig || sig === seatSig)) return
+          seatSig = sig
           let seat = 'unknown'
           let dom = false
           let error = null
@@ -1572,6 +1598,7 @@ window.__ModuleLoader__.load({
                 phase,
                 seat,
                 dom,
+                state: sig,
                 error,
                 slot: (() => {
                   try {
@@ -1612,6 +1639,17 @@ window.__ModuleLoader__.load({
           setTimeout(() => reportSeat('t3'), 3000)
           setTimeout(() => reportSeat('t12'), 12000)
         } catch {}
+
+        // 纯诊断：5 秒看一眼「自动」座位是否真的在页面上，状态变了才写 beacon。
+        ctx.effect(() => {
+          const timer = setInterval(() => {
+            try {
+              if (document.visibilityState !== 'visible') return
+              reportSeat('poll')
+            } catch {}
+          }, 5000)
+          return () => clearInterval(timer)
+        }, 'model-health: seat beacon')
 
         ctx.effect(() => {
           const disposers = [ctx.locale.register(NS, DICT)]

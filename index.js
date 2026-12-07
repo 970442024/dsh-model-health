@@ -21,7 +21,7 @@ import {
 } from './lib/pools.js'
 import { createContract, buildManifest, PROTOCOL, normalizeRoute } from './lib/contract.js'
 
-const PLUGIN_VERSION = '0.2.0'
+const PLUGIN_VERSION = '0.2.1'
 const PROTOCOL_BASE = '/api/model-health/v1'
 
 // [@ 2026-11-07T14:05:00+08:00 | 探测流量必须逃出failover,否则健康结论记在别人头上 | 修复 | index.js#L8-L14 | 关联:failover.js#L1755]
@@ -244,7 +244,7 @@ export function apply(ctx, entryConfig = {}) {
   const activatedAt = Date.now()
 
   ;(() => {
-    const claim = { plugin: 'dsh-model-health', activatedAt, pid: process.pid, version: '0.2.0' }
+    const claim = { plugin: 'dsh-model-health', activatedAt, pid: process.pid, version: PLUGIN_VERSION }
     mkdir(dirname(statePath), { recursive: true })
       .then(() => writeFile(markerPath, JSON.stringify(claim, null, 2), { mode: 0o600 }))
       .catch(() => {})
@@ -2006,7 +2006,7 @@ export function apply(ctx, entryConfig = {}) {
         available: petPool().map((item) => item.key),
         candidateCount: petCandidates().length,
       },
-      plugin: { activatedAt, pid: process.pid, version: '0.2.0' },
+      plugin: { activatedAt, pid: process.pid, version: PLUGIN_VERSION },
       settings: {
         autoTestOnSession: settings.autoTestOnSession,
         autoRefreshHours: Number(settings.autoRefreshHours ?? 6),
@@ -2712,6 +2712,9 @@ export function apply(ctx, entryConfig = {}) {
                   phase: detail.phase ?? null,
                   seat: detail.seat ?? null,
                   dom: detail.dom === true,
+                  // 可见状态的签名（座位/按钮/锁/按钮尺寸）。轮询只在这个值变了时才写盘，
+                  // 所以它为 null 说明这次不是轮询，或者采集时还没拿到 DOM。
+                  state: typeof detail.state === 'string' ? detail.state.slice(0, 200) : null,
                   error: detail.error ?? null,
                   // 座位落在哪个插槽（必须是 conversation.input.right/left，
                   // 绝不能是 conversation.input.model —— 那是官方模型选择器的专属位）

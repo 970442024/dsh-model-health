@@ -319,6 +319,28 @@ export function createFailover(ctx, deps = {}) {
       if (!sessionId) continue
       autoMode.set(sessionId, { since: Number(value?.since) || Date.now(), applied: undefined })
     }
+    // 子代理继承会持续新增条目，落盘后永不减少 —— 长期用下来 state.json 里会攒出
+    // 一堆早已结束的会话。这里只做有界清理：超过 30 天的、以及超出上限后最旧的。
+    // 丢掉的都是很久没动过的会话，真要再用到时用户在输入框重新开一次 Auto 即可。
+    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000
+    let pruned = 0
+    for (const [sessionId, value] of [...autoMode.entries()]) {
+      if (Number(value?.since) >= cutoff) continue
+      autoMode.delete(sessionId)
+      pruned += 1
+    }
+    const MAX_AUTO_ENTRIES = 300
+    if (autoMode.size > MAX_AUTO_ENTRIES) {
+      const byAge = [...autoMode.entries()].sort((a, b) => (Number(b[1]?.since) || 0) - (Number(a[1]?.since) || 0))
+      for (const [sessionId] of byAge.slice(MAX_AUTO_ENTRIES)) {
+        autoMode.delete(sessionId)
+        pruned += 1
+      }
+    }
+    if (pruned > 0) {
+      logger?.info?.(`[model-health] failover: 清理 ${pruned} 个过期会话的 Auto 记录`)
+      persist()
+    }
     if (autoMode.size > 0) logger?.info?.(`[model-health] failover: 恢复 ${autoMode.size} 个会话的 Auto 模式`)
   }
 

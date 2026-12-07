@@ -4,6 +4,29 @@ All notable changes to this project are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] — 2026-12-08
+
+Fixes found by running 0.2.0 on a live host rather than by reading the code.
+
+### Fixed
+
+- **The UI self-check no longer lies about the composer button.** The beacon only
+  reported at mount / +3 s / +12 s, so if the plugin activated *before* a session
+  was open, it kept saying `dom: false` long after the toggle rendered. A 5-second
+  poll now rewrites the beacon whenever the visible state actually changed
+  (`seat|mounted|pressed|locked|size`), and each report carries that signature in
+  the new `state` field. Costs nothing when nothing changes.
+- **Inherited Auto records are bounded.** Child sessions inherit Auto from their
+  parent, and every inherited record was persisted forever (101 entries on the
+  dev machine after six weeks). Records older than 30 days are dropped on load and
+  the table is capped at 300, newest first. Re-enabling Auto in an old session is
+  one click.
+
+### Changed
+
+- `plugin.version` in `/v1/status` and `/state` is now read from `PLUGIN_VERSION`
+  instead of a second hardcoded string.
+
 ## [0.2.0] — 2026-12-08
 
 The release that turns a private deployment helper into a general-purpose plugin.

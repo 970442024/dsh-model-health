@@ -85,7 +85,7 @@ export function apply(ctx) {
 {
   "ok": true,
   "protocol": "dsh.model-health/1",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "service": { "name": "modelHealth", "provided": true, "live": true, "sameInstance": true, "error": null },
   "progress": { "active": false, "total": 0, "done": 0, "phase": "idle" },
   "running": false,
