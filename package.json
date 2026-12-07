@@ -1,24 +1,50 @@
 {
   "name": "dsh-model-health",
-  "version": "0.1.0",
-  "private": true,
+  "version": "0.2.0",
+  "description": "Model health, automatic failover, and task continuation for DSH — probe every configured model, switch to a working one, resume the interrupted turn, and expose the same capability to other plugins through one documented protocol.",
+  "license": "MIT",
   "type": "module",
-  "description": "Probe every model's real connectivity and keep only reachable models in the model picker.",
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./lib/rank": "./lib/rank.js",
+    "./lib/pools": "./lib/pools.js",
+    "./lib/contract": "./lib/contract.js",
+    "./lib/net-probe": "./lib/net-probe.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "failover.js",
+    "auto-continue.js",
     "client.js",
+    "lib/*.js",
     "cordis.patch.yml",
     "package.json",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "docs/*.md",
+    "tools/*.mjs",
+    "test/*.mjs",
     "locale/*.json",
     "icon.svg"
+  ],
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "scan": "node tools/sensitive-scan.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "model-health",
+    "failover",
+    "llm",
+    "openai-compatible",
+    "plugin"
   ],
   "dsh": {
     "bundle": {
@@ -31,6 +57,7 @@
     }
   },
   "engines": {
+    "node": ">=20",
     "dsh": ">=0.2.0-rc.2 <0.3.0"
   }
 }

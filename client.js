@@ -22,18 +22,70 @@ window.__ModuleLoader__.load({
         autoOffHint: '点一下开启自动换模型：任何一个模型出问题（限流/额度耗尽/超时/调用失败）都自动切到可用的那个，任务不中断',
         autoLockHint: '自动模式已开启：模型由插件接管，关闭「自动」后才能手动选择模型',
         autoForcedHint:
-          '桌宠工作区的会话固定由「桌宠模型」池接管：自动换模型不能关闭、模型选择器已锁；要换模型请去「模型健康 → 桌宠模型」改开关',
-        petTitle: '桌宠模型',
-        petSubtitle: '桌宠工作区里的对话和轮末判断都跑在这几个模型上，和上面的主工作区池分开',
+          '这个会话由受管模型池接管：自动换模型不能关闭、模型选择器已锁；要换模型请到「模型健康」里改池设置',
+        switchDone: '已自动切换：{from} → {to}',
+        switchDoneSimple: '模型已自动切换',
+        switchBlocked: '池内暂无可用模型，本轮未切换',
+        petTitle: '外部应用模型',
+        petSubtitle: '受管应用（例如桌面助手、自动化面板）用这个池，与主工作区池分开',
         petCount: '已选 {n} 个 · 当前可用 {ok} 个',
         petRule:
-          '检测通过的模型会自动出现在这里；开关默认关闭，打开才会进池；下次检测不连通的会自动移出；桌宠工作区里的会话只跑这里打开的模型（主工作区不受影响）',
+          '下面列的是健康检测判为通过的模型；勾几个就是几个，受管应用只跑勾上的这几个；下一次检测不通过的会自动移出，与开关无关',
         petEmpty: '还没有检测通过的模型：先点上方「一键检测」，通过的模型会自动出现在这里',
-        petSaved: '已保存：桌宠池 {n} 个模型',
+        petSaved: '已保存：池内 {n} 个模型',
         petOn: '已在这个池子里，点一下移出',
-        petOff: '点一下加进桌宠池',
+        petOff: '点一下加进这个池',
         petKept: '已选，但这次检测不可用',
         petUnavailable: '暂不可用',
+        petCooling: '限流/超时，稍后自动恢复',
+        petFailed: '已失效，观察名单复测中',
+        petOffline: '厂商目录里已没有',
+        petDeepFail: '深度测试失败（24 小时内）',
+        poolTitle: '模型池',
+        poolSubtitle:
+          '一个池 = 一组供自动切换使用的模型。受管应用（桌面助手、自动化面板等）用的就是这里的池；不选任何池时不做限制',
+        poolCount: '已选 {n} 个 · 当前可用 {ok} 个 · 候选 {total} 个（可用 {usable}）',
+        poolTabHint: '{name}：已选 {n} 个',
+        poolNewPlaceholder: '新池名称',
+        poolCreate: '新建',
+        poolSearchPlaceholder: '搜索模型或厂商…',
+        poolAllProviders: '全部厂商（{n}）',
+        poolStatusUsable: '只看可用',
+        poolStatusSelected: '只看已选',
+        poolStatusUnselected: '只看未选',
+        poolStatusAll: '全部状态',
+        poolSortTier: '按强弱档位',
+        poolSortLatency: '按实测耗时',
+        poolSortName: '按名称',
+        poolBatchAdd: '把筛选出的 {n} 个加入',
+        poolBatchRemove: '把筛选出的 {n} 个移出',
+        poolShowing: '显示 {shown}/{total} 个',
+        poolEnforceOn: '强制只用池内模型',
+        poolAutoOn: '该池会话强制自动切换',
+        poolFlagAuto: '强制自动切换',
+        poolFlagEnforce: '拦截池外模型',
+        poolFlagTier: '优先同档位',
+        poolFlagsHint:
+          '「强制自动切换」= 属于这个池的会话由插件选模型；「拦截池外模型」= 请求层发现池外模型时改选池内成员；「优先同档位」= 切换时先在同档位（±1）里找',
+        poolEmpty: '没有候选模型：先点上方「一键检测」',
+        poolNoMatch: '没有符合筛选条件的模型',
+        poolShowMore: '再看 {rest} 个',
+        poolSaved: '已保存：{name} 池 {n} 个模型',
+        poolBadName: '池名只能用小写字母、数字、点、下划线或短横线，长度 1–32',
+        poolCreated: '已切到新池 {name}，下面勾选即保存',
+        bridgeTitle: '侧桥',
+        bridgeSubtitle:
+          '模型健康里通过检测的模型直接就是这个 OpenAI 兼容接口的候选池，不另存名单；主池整体限流或凭证失效时由它兜底',
+        bridgeHealthy: '候选 {n} 个 · 覆盖 {p} 家供应商',
+        bridgeCalls: '本次请求 {calls} 次 · 成功 {ok} · 失败 {fail}',
+        bridgeTools: '工具请求 {req} 次 · 实际调用 {n} 次',
+        bridgeLastNone: '本次运行还没有请求经过侧桥',
+        bridgeLast: '最近服务：{model} · {time}',
+        bridgeTest: '测一下',
+        bridgeTesting: '测试中…',
+        bridgeTestOk: '通了：{model} · {ms}ms · {content}',
+        bridgeTestFail: '没通：{model} · {error}',
+        bridgeProviders: '候选来源',
         title: '模型健康',
         subtitle:
           '点「一键检测」拉取各厂商的模型列表、按上游填好上下文等参数并逐个验证连通性；不可用的模型会自动关闭，不会出现在输入框的模型选择器里。打开本页不会自动检测。',
@@ -83,18 +135,70 @@ window.__ModuleLoader__.load({
         autoOffHint: 'Click to turn on auto model switching: any model problem (rate limit, quota, timeout, call failure) falls over to a working model so the task never stalls',
         autoLockHint: 'Auto mode is on: the model is managed for you. Turn Auto off to pick a model manually',
         autoForcedHint:
-          'Sessions in the pet workspace are always driven by the pet model pool: auto switching cannot be turned off and the picker is locked. Change models under Model Health → Pet models.',
-        petTitle: 'Pet models',
-        petSubtitle: 'Talks and end-of-turn reviews inside the pet workspace run on these models, separate from the main pool above',
+          'This session is governed by a managed model pool: auto switching stays on and the model picker is locked. Change the pool under Model Health.',
+        switchDone: 'Switched automatically: {from} → {to}',
+        switchDoneSimple: 'Model switched automatically',
+        switchBlocked: 'No usable model in the pool; not switched this turn',
+        petTitle: 'Managed-app models',
+        petSubtitle: 'A managed app (desktop assistant, automation panel, …) uses this pool, separate from the main one above',
         petCount: '{n} selected · {ok} available now',
         petRule:
-          'Models that pass a test show up here automatically; switches start off — turn one on to put it in the pool. Models that fail the next test are removed. Sessions in the pet workspace only run the models switched on here (the main workspace is unaffected).',
+          'The list below is every model the health test passed. Tick as many as you want — those are the pool. A model that fails the next test is removed regardless of its switch.',
         petEmpty: 'No model has passed a test yet: run “Test all” above, passing models show up here automatically',
-        petSaved: 'Saved: {n} models in the pet pool',
+        petSaved: 'Saved: {n} models in this pool',
         petOn: 'In the pool — click to remove',
-        petOff: 'Click to add to the pet pool',
+        petOff: 'Click to add to this pool',
         petKept: 'Selected, but unavailable in the last test',
         petUnavailable: 'Unavailable',
+        petCooling: 'Rate limited or timed out — returns shortly',
+        petFailed: 'Failed — re-testing from the watch list',
+        petOffline: 'No longer in the provider catalog',
+        petDeepFail: 'Deep test failed within 24h',
+        poolTitle: 'Model pools',
+        poolSubtitle:
+          'A pool is just a set of models auto switching may use. Managed clients (a desktop pet, an embedded panel) consume the same pools. No pool selected means no restriction.',
+        poolCount: 'Selected {n} · available now {ok} · candidates {total} (usable {usable})',
+        poolTabHint: '{name}: {n} selected',
+        poolNewPlaceholder: 'New pool name',
+        poolCreate: 'Create',
+        poolSearchPlaceholder: 'Search model or provider…',
+        poolAllProviders: 'All providers ({n})',
+        poolStatusUsable: 'Usable only',
+        poolStatusSelected: 'Selected only',
+        poolStatusUnselected: 'Not selected',
+        poolStatusAll: 'Any status',
+        poolSortTier: 'Sort by strength',
+        poolSortLatency: 'Sort by latency',
+        poolSortName: 'Sort by name',
+        poolBatchAdd: 'Add the {n} filtered',
+        poolBatchRemove: 'Remove the {n} filtered',
+        poolShowing: 'Showing {shown}/{total}',
+        poolEnforceOn: 'pool-only enforced',
+        poolAutoOn: 'auto forced for this pool',
+        poolFlagAuto: 'Force auto switching',
+        poolFlagEnforce: 'Block out-of-pool models',
+        poolFlagTier: 'Prefer same tier',
+        poolFlagsHint:
+          '"Force auto switching" = sessions in this pool are always routed by the plugin; "Block out-of-pool models" = the request layer replaces an out-of-pool model with a pool member; "Prefer same tier" = failover looks inside the same tier (±1) first.',
+        poolEmpty: 'No candidate models yet — run “Test all” above first',
+        poolNoMatch: 'No model matches the filters',
+        poolShowMore: 'Show {rest} more',
+        poolSaved: 'Saved: {n} models in pool {name}',
+        poolBadName: 'Pool name allows lowercase letters, digits, dot, underscore or dash, 1–32 chars',
+        poolCreated: 'Switched to pool {name}; ticking below saves immediately',
+        bridgeTitle: 'Side bridge',
+        bridgeSubtitle:
+          'Models that pass a test in Model Health are the candidate pool of this OpenAI-compatible endpoint — no separate list. It takes over when the main pool is throttled or credentials fail',
+        bridgeHealthy: '{n} candidates across {p} providers',
+        bridgeCalls: '{calls} requests this run · {ok} ok · {fail} failed',
+        bridgeTools: '{req} tool requests · {n} tool calls',
+        bridgeLastNone: 'No request has gone through the bridge yet in this run',
+        bridgeLast: 'Last served: {model} · {time}',
+        bridgeTest: 'Test',
+        bridgeTesting: 'Testing…',
+        bridgeTestOk: 'OK: {model} · {ms}ms · {content}',
+        bridgeTestFail: 'Failed: {model} · {error}',
+        bridgeProviders: 'Candidates from',
         title: 'Model Health',
         subtitle:
           'Press “Test all” to pull each provider’s model list, fill in context and other parameters from the vendor, and verify connectivity. Models that fail are switched off and stay out of the picker. Opening this page never tests anything.',
@@ -140,10 +244,10 @@ window.__ModuleLoader__.load({
     }
 
     const CSS = `
-/* [@ 2026-10-28T02:26:00+08:00 | 卡片禁收缩,滚动条压缩裁切,桌宠池消失修复 | 修复 | E:/DSH-model-health/client.js#L134-L152 | 关联:PetPool#L573-L652]
+/* [@ 2026-10-28T02:26:00+08:00 | 卡片禁收缩,滚动条压缩裁切,外部应用池消失修复 | 修复 | client.js#L134-L152 | 关联:PetPool#L573-L652]
    根因：.mh-root 是纵向 flex 容器，子项默认 flex-shrink:1；.mh-card 又有 overflow:hidden——
    CSS 里 flex 子项的自动最小尺寸（min-height:auto）在 overflow 非 visible 时解析为 0，
-   内容溢出触发滚动时卡片会被压到 0 高、内容被裁掉，最底部的桌宠模型池最先消失。
+   内容溢出触发滚动时卡片会被压到 0 高、内容被裁掉，最底部的模型池最先消失。
    修法：所有直接子项 flex:0 0 auto，高度只由内容决定，溢出交给宿主滚动容器。 */
 .mh-root { display:flex; flex-direction:column; gap:16px; color: var(--dsw-alias-label-primary); }
 .mh-root > * { flex: 0 0 auto; }
@@ -160,9 +264,32 @@ window.__ModuleLoader__.load({
 .mh-btn-primary:hover:not(:disabled) { background: var(--dsw-static-deepseek-600, #3f5ae0); }
 .mh-btn-sm { height:26px; padding:0 10px; font-size:11px; }
 .mh-card { border:1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-1); border-radius:13px; overflow:hidden; }
-/* 桌宠模型区上移到页面顶部后，检测通过的模型可能有几十个（实测 57），必须限高内滚，
+/* 外部应用模型区上移到页面顶部后，检测通过的模型可能有几十个（实测 57），必须限高内滚，
    否则厂商清单会被整个顶出屏幕。这里是普通块级滚动容器，不参与 .mh-root 的 flex 分配。 */
 .mh-pet-rows { max-height:320px; overflow-y:auto; }
+/* 模型池面板：池切换 / 搜索 / 厂商筛选 / 状态筛选 / 批量勾选。
+   用户点名过「几百个模型、几十个厂商时不可能是滚动查找」，
+   所以筛选条必须始终在列表上方、不随滚动消失。 */
+.mh-pool-tabs { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 14px;
+  border-bottom:1px solid var(--dsw-alias-border-l1); }
+.mh-pool-tab { height:28px; padding:0 10px; border-radius:8px; font-size:12px; cursor:pointer;
+  display:inline-flex; align-items:center; gap:6px; border:1px solid var(--dsw-alias-border-l2);
+  background:transparent; color: var(--dsw-alias-label-secondary); }
+.mh-pool-tab:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.mh-pool-tab[aria-pressed='true'] { border-color: var(--dsw-static-deepseek-500, #4d6bfe);
+  color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.mh-pool-tab-count { font-size:10px; color: var(--dsw-alias-label-tertiary); }
+.mh-pool-new { width:132px; flex:none; }
+.mh-pool-filters { display:flex; gap:8px; flex-wrap:wrap; align-items:center; padding:10px 14px;
+  border-bottom:1px solid var(--dsw-alias-border-l1); }
+.mh-pool-search { flex:1 1 200px; min-width:140px; }
+.mh-pool-select { flex:none; max-width:190px; }
+.mh-pool-count { padding:8px 14px 0; }
+.mh-pool-settings { display:flex; gap:16px; flex-wrap:wrap; padding:10px 14px 0; }
+.mh-pool-flag { display:inline-flex; align-items:center; gap:8px; font-size:12px;
+  color: var(--dsw-alias-label-secondary); cursor:pointer; }
+.mh-pool-more { display:flex; justify-content:center; padding:10px 14px;
+  border-top:1px solid var(--dsw-alias-border-l1); }
 .mh-card-head { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 14px;
   background: var(--dsw-alias-bg-layer-2); border-bottom:1px solid var(--dsw-alias-border-l1); flex-wrap:wrap; }
 .mh-provider { font-size:13px; font-weight:600; }
@@ -212,17 +339,50 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-secondary); background: var(--dsw-alias-bg-layer-2);
   border-left:3px solid var(--dsw-static-deepseek-500, var(--dsw-alias-brand-primary)); }
 .mh-error { color: var(--dsw-alias-state-error-primary); }
-.mh-auto-model { display:inline-flex; align-items:center; gap:6px; height:26px; padding:0 10px; border-radius:999px;
-  font-size:12px; font-weight:500; line-height:1; cursor:pointer; white-space:nowrap; flex:none;
-  border:1px solid var(--dsw-alias-border-l2); background: transparent; color: var(--dsw-alias-label-secondary);
+/* 「自动」开关：挂在输入框左侧模式区（GenUI / 专家那一排）。
+   三条硬约束（用户点名）：
+     1) 颜色/字号/圆角全部走宿主主题变量，看起来就是宿主自己的工具条按钮；
+     2) 宽度自适应：工具条变窄时折叠成状态点，绝不挤压或覆盖官方模型选择器；
+     3) 关闭时不改变宿主任何控件（锁只作用于开启期间）。 */
+.mh-auto-model { display:inline-flex; align-items:center; justify-content:center; gap:5px;
+  height:24px; padding:0 9px; margin:0; border-radius:var(--dsw-radius-4, 8px);
+  font-family:inherit; font-size:12px; font-weight:500; line-height:1; letter-spacing:0;
+  cursor:pointer; white-space:nowrap; flex:0 0 auto; min-width:0; max-width:100%;
+  box-sizing:border-box; border:1px solid transparent;
+  background: var(--dsw-alias-button-tool-bar-fill-invisible, transparent);
+  color: var(--dsw-alias-label-secondary);
   transition: background .15s, border-color .15s, color .15s; }
-.mh-auto-model:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
+.mh-auto-model:hover:not(:disabled) {
+  background: var(--dsw-alias-button-tool-bar-hover, var(--dsw-alias-interactive-bg-hover)); }
+.mh-auto-model:focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:1px; }
 .mh-auto-model:disabled { opacity:.6; cursor:default; }
-.mh-auto-model[aria-pressed='true'] { border-color: transparent;
-  background: var(--dsw-static-deepseek-500, #4d6bfe); color:#fff; }
-.mh-auto-dot { width:6px; height:6px; border-radius:50%; background: currentColor; opacity:.65; flex:none; }
-.mh-auto-model[aria-pressed='true'] .mh-auto-dot { opacity:1; animation: mh-auto-pulse 1.6s ease-in-out infinite; }
-@keyframes mh-auto-pulse { 0%, 100% { opacity:1; } 50% { opacity:.3; } }
+.mh-auto-model[aria-pressed='true'] {
+  border-color: var(--dsw-alias-button-ghost-active-border, transparent);
+  background: var(--dsw-alias-button-ghost-active-fill, var(--dsw-alias-interactive-bg-active));
+  color: var(--dsw-alias-label-primary); }
+.mh-auto-label { overflow:hidden; text-overflow:ellipsis; }
+.mh-auto-dot { width:6px; height:6px; border-radius:50%; background:currentColor; opacity:.5; flex:none; }
+.mh-auto-model[aria-pressed='true'] .mh-auto-dot {
+  opacity:1; background: var(--dsw-alias-state-success-primary, currentColor);
+  animation: mh-auto-pulse 1.8s ease-in-out infinite; }
+@keyframes mh-auto-pulse { 0%,100% { opacity:1; } 50% { opacity:.35; } }
+/* 折叠态：只留状态点，固定 22px —— 窄输入框下列即使多也不会把邻居挤走 */
+.mh-auto-model.mh-auto-compact { width:22px; padding:0; gap:0; }
+.mh-auto-model.mh-auto-compact .mh-auto-label { display:none; }
+@media (prefers-reduced-motion: reduce) {
+  .mh-auto-model[aria-pressed='true'] .mh-auto-dot { animation:none; }
+}
+/* 会话内「模型已自动切换」提示：只在真的切换过之后出现，12 秒后自动收起。
+   放在输入框上方的 dock 区，不占输入框工具条的横向空间，因此不会遮挡任何按钮。 */
+.mh-switchbar { display:flex; align-items:center; gap:6px; max-width:100%; min-width:0; overflow:hidden; }
+.mh-switch-chip { display:inline-flex; align-items:center; gap:6px; max-width:100%; min-width:0;
+  height:22px; padding:0 9px; border-radius:999px; box-sizing:border-box;
+  font-family:inherit; font-size:11px; line-height:1;
+  border:1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary); cursor:pointer; }
+.mh-switch-chip:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.mh-switch-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.mh-switch-chip[data-tone='warn'] { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-primary); }
 `
 
     async function request(path, init) {
@@ -443,9 +603,10 @@ window.__ModuleLoader__.load({
         ),
         error ? h('div', { className: 'mh-notice mh-error' }, t('loadFailed', { message: error })) : null,
         notice ? h('div', { className: 'mh-notice' }, notice) : null,
-        // [@ 2026-10-28T23:58:00+08:00 | 桌宠区上移,一键检测下方,检测驱动自动入区 | 项目 | E:/DSH-model-health/client.js#L427-L432]
-        // 顺序按用户要求：紧接标题/一键检测，先看桌宠池，再看厂商清单。
-        h(PetPool, { key: 'pet-pool', t }),
+        // [@ 2026-10-28T23:58:00+08:00 | 外部应用区上移,一键检测下方,检测驱动自动入区 | 项目 | client.js#L427-L432]
+        // 顺序按用户要求：紧接标题/一键检测，先看外部应用池，再看厂商清单。
+        h(ModelPools, { key: 'model-pools', t }),
+        h(BridgePanel, { key: 'bridge', t }),
         h(
           'div',
           { className: 'mh-card', key: 'add-note' },
@@ -458,7 +619,10 @@ window.__ModuleLoader__.load({
         ),
         snapshot && providers.length === 0 ? h('div', { className: 'mh-notice' }, t('empty')) : null,
         providers.map((provider) => {
-          const okCount = provider.models.filter((model) => model.state === 'ok').length
+          // [@ 2026-11-17T23:39:00+08:00 | 行内「可用」与外部应用候选同口径 | 修复 | client.js#L487"]
+          // 可用 = 探测通过 且 厂商目录里还在（enabled 已经包含这两条），
+          // 否则面板说可用、外部应用池里却没有它，两个数又对不上。
+          const okCount = provider.models.filter((model) => model.state === 'ok' && model.enabled).length
           return h(
             'div',
             { className: 'mh-card', key: provider.id },
@@ -535,20 +699,387 @@ window.__ModuleLoader__.load({
       )
     }
 
-    // [@ 2026-10-27T23:24:00+08:00 | 桌宠模型区,池子勾选,计划2.5 | 项目 | E:/DSH-model-health/client.js#L499-L580]
-    // 「桌宠模型」区（计划 2.5：模型健康底部，新增）：桌宠工作区里的对话与轮末判断跑在这几个模型上，
-    // 和上方主工作区池分开。候选与健康准入完全复用 /pet 接口（那边只给 state==='ok' 的），
-    // 这里只负责让人勾选，不另立一套「能不能用」的标准。
-    function PetPool(props) {
+    // [@ 2026-12-07T15:05:00+08:00 | 通用模型池面板,搜索/厂商筛选/批量选择 | 重构 | client.js#PetPool]
+    // 模型池 = 一组 provider/model。外部应用只是其中一个保留池名（`pet`），
+    // 任何项目、任何受管客户端都能用自己的池，插件不预设任何产品。
+    //
+    // 便捷性（用户明确要求）：几百个模型 / 几十个厂商时不能让人滚着找。
+    // 因此这里是「搜索 + 厂商筛选 + 状态筛选 + 排序 + 批量勾选/取消」，
+    // 批量操作只作用于**当前筛选结果**，所见即所得，不会误改看不见的模型。
+    function ModelPools(props) {
       const t = props.t ?? ((key) => key)
+      const [poolName, setPoolName] = useState('pet')
       const [data, setData] = useState(null)
+      const [poolList, setPoolList] = useState([])
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const [notice, setNotice] = useState('')
+      const [query, setQuery] = useState('')
+      const [provider, setProvider] = useState('')
+      const [status, setStatus] = useState('usable')
+      const [sortBy, setSortBy] = useState('tier')
+      const [newName, setNewName] = useState('')
+      const [limit, setLimit] = useState(200)
+
+      const loadList = useCallback(async () => {
+        try {
+          const out = await request('/pools')
+          setPoolList(Array.isArray(out?.pools) ? out.pools : [])
+        } catch {
+          // 列表失败不影响当前池渲染
+        }
+      }, [])
+
+      const load = useCallback(async (name) => {
+        try {
+          setData(await request('/pools?name=' + encodeURIComponent(name)))
+          setError('')
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        }
+      }, [])
+
+      useEffect(() => {
+        loadList()
+      }, [loadList])
+
+      useEffect(() => {
+        load(poolName)
+      }, [poolName, load])
+
+      const save = async (payload) => {
+        setBusy(true)
+        setNotice('')
+        try {
+          const out = await request('/pools', {
+            method: 'POST',
+            body: JSON.stringify({ name: poolName, ...payload }),
+          })
+          if (out && Array.isArray(out.candidates)) {
+            setData(out)
+            setNotice(t('poolSaved', { n: (out.selected ?? []).length, name: poolName }))
+          } else {
+            setNotice(t('poolSaved', { n: (payload.models ?? []).length, name: poolName }))
+            await load(poolName)
+          }
+          setError('')
+          loadList()
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const selected = new Set(data?.selected ?? [])
+      const candidates = data?.candidates ?? []
+      const usableCount = candidates.filter((item) => item.usable !== false).length
+      const providers = Array.from(new Set(candidates.map((item) => item.provider))).sort()
+
+      const q = query.trim().toLowerCase()
+      const filtered = candidates.filter((item) => {
+        if (q) {
+          const hay = (item.model + ' ' + item.provider).toLowerCase()
+          if (!hay.includes(q)) return false
+        }
+        if (provider && item.provider !== provider) return false
+        if (status === 'usable' && item.usable === false) return false
+        if (status === 'selected' && !selected.has(item.key)) return false
+        if (status === 'unselected' && selected.has(item.key)) return false
+        return true
+      })
+      const sorted = filtered.slice().sort((a, b) => {
+        if (sortBy === 'latency') return (a.latencyMs || 1e9) - (b.latencyMs || 1e9)
+        if (sortBy === 'name') return String(a.model).localeCompare(String(b.model))
+        // 默认按强弱档位：先档位，再同档位内的实测耗时
+        return (b.rank || 0) - (a.rank || 0) || (a.latencyMs || 1e9) - (b.latencyMs || 1e9)
+      })
+      const shown = sorted.slice(0, limit)
+
+      const toggle = (key) => {
+        const next = selected.has(key)
+          ? (data?.selected ?? []).filter((item) => item !== key)
+          : [...(data?.selected ?? []), key]
+        save({ models: next })
+      }
+
+      const batch = (mode) => {
+        const keys = sorted.map((item) => item.key)
+        if (mode === 'add') save({ add: keys })
+        else save({ remove: keys, why: 'batch' })
+      }
+
+      const createPool = () => {
+        const name = newName.trim().toLowerCase()
+        if (!/^[a-z0-9][a-z0-9._-]{0,31}$/.test(name)) {
+          setError(t('poolBadName'))
+          return
+        }
+        setNewName('')
+        setPoolName(name)
+        setNotice(t('poolCreated', { name }))
+      }
+
+      const setFlag = (key, value) => save({ [key]: value })
+
+      return h(
+        'div',
+        { className: 'mh-card', key: 'model-pools' },
+        h(
+          'div',
+          { className: 'mh-card-head' },
+          h(
+            'div',
+            { style: { minWidth: 0, flex: '1 1 auto' } },
+            h('div', { className: 'mh-provider' }, t('poolTitle')),
+            h('div', { className: 'mh-pmeta' }, t('poolSubtitle')),
+            h(
+              'div',
+              { className: 'mh-pmeta' },
+              t('poolCount', {
+                n: (data?.selected ?? []).length,
+                ok: (data?.available ?? []).length,
+                total: candidates.length,
+                usable: usableCount,
+              }),
+            ),
+          ),
+        ),
+        // 池切换 + 新建
+        h(
+          'div',
+          { className: 'mh-pool-tabs' },
+          (poolList.length > 0 ? poolList : [{ name: 'pet', count: 0 }, { name: 'session', count: 0 }]).map((item) =>
+            h(
+              'button',
+              {
+                type: 'button',
+                key: 'pool:' + item.name,
+                className: 'mh-pool-tab',
+                'aria-pressed': item.name === poolName ? 'true' : 'false',
+                title: t('poolTabHint', { name: item.name, n: item.count ?? 0 }),
+                onClick: () => {
+                  setPoolName(item.name)
+                  setLimit(200)
+                  setNotice('')
+                },
+              },
+              item.name,
+              h('span', { className: 'mh-pool-tab-count' }, String(item.count ?? 0)),
+            ),
+          ),
+          h('input', {
+            className: 'mh-input mh-pool-new',
+            placeholder: t('poolNewPlaceholder'),
+            value: newName,
+            onChange: (event) => setNewName(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') createPool()
+            },
+          }),
+          h(
+            'button',
+            { type: 'button', className: 'mh-btn', disabled: busy || !newName.trim(), onClick: createPool },
+            t('poolCreate'),
+          ),
+        ),
+        // 搜索 / 厂商 / 状态 / 排序
+        h(
+          'div',
+          { className: 'mh-pool-filters' },
+          h('input', {
+            className: 'mh-input mh-pool-search',
+            placeholder: t('poolSearchPlaceholder'),
+            value: query,
+            onChange: (event) => {
+              setQuery(event.target.value)
+              setLimit(200)
+            },
+          }),
+          h(
+            'select',
+            {
+              className: 'mh-input mh-pool-select',
+              value: provider,
+              onChange: (event) => setProvider(event.target.value),
+            },
+            h('option', { value: '' }, t('poolAllProviders', { n: providers.length })),
+            providers.map((item) => h('option', { value: item, key: 'p:' + item }, item)),
+          ),
+          h(
+            'select',
+            {
+              className: 'mh-input mh-pool-select',
+              value: status,
+              onChange: (event) => setStatus(event.target.value),
+            },
+            h('option', { value: 'usable' }, t('poolStatusUsable')),
+            h('option', { value: 'selected' }, t('poolStatusSelected')),
+            h('option', { value: 'unselected' }, t('poolStatusUnselected')),
+            h('option', { value: 'all' }, t('poolStatusAll')),
+          ),
+          h(
+            'select',
+            {
+              className: 'mh-input mh-pool-select',
+              value: sortBy,
+              onChange: (event) => setSortBy(event.target.value),
+            },
+            h('option', { value: 'tier' }, t('poolSortTier')),
+            h('option', { value: 'latency' }, t('poolSortLatency')),
+            h('option', { value: 'name' }, t('poolSortName')),
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'mh-btn', disabled: busy || sorted.length === 0, onClick: () => batch('add') },
+            t('poolBatchAdd', { n: sorted.length }),
+          ),
+          h(
+            'button',
+            { type: 'button', className: 'mh-btn', disabled: busy || sorted.length === 0, onClick: () => batch('remove') },
+            t('poolBatchRemove', { n: sorted.length }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'mh-pmeta mh-pool-count' },
+          t('poolShowing', { shown: shown.length, total: sorted.length }),
+          data?.enforce ? ` · ${t('poolEnforceOn')}` : '',
+          data?.autoMode ? ` · ${t('poolAutoOn')}` : '',
+        ),
+        // 池设置（受管池语义由池字段表达，不预设任何产品）
+        h(
+          'div',
+          { className: 'mh-pool-settings' },
+          h(
+            'label',
+            { className: 'mh-pool-flag' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'mh-switch',
+                role: 'switch',
+                'aria-checked': data?.autoMode ? 'true' : 'false',
+                disabled: busy,
+                onClick: () => setFlag('autoMode', !data?.autoMode),
+              },
+              h('span', { className: 'mh-knob' }),
+            ),
+            t('poolFlagAuto'),
+          ),
+          h(
+            'label',
+            { className: 'mh-pool-flag' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'mh-switch',
+                role: 'switch',
+                'aria-checked': data?.enforce ? 'true' : 'false',
+                disabled: busy,
+                onClick: () => setFlag('enforce', !data?.enforce),
+              },
+              h('span', { className: 'mh-knob' }),
+            ),
+            t('poolFlagEnforce'),
+          ),
+          h(
+            'label',
+            { className: 'mh-pool-flag' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'mh-switch',
+                role: 'switch',
+                'aria-checked': data?.tierLock === 'off' ? 'false' : 'true',
+                disabled: busy,
+                onClick: () => setFlag('tierLock', data?.tierLock === 'off' ? 'prefer' : 'off'),
+              },
+              h('span', { className: 'mh-knob' }),
+            ),
+            t('poolFlagTier'),
+          ),
+        ),
+        h('div', { className: 'mh-pmeta mh-pool-count' }, t('poolFlagsHint')),
+        error ? h('div', { className: 'mh-pmeta mh-error', style: { padding: '0 14px 10px' } }, error) : null,
+        notice ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 10px' } }, notice) : null,
+        candidates.length === 0
+          ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 12px' } }, t('poolEmpty'))
+          : shown.length === 0
+            ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 12px' } }, t('poolNoMatch'))
+            : h(
+                'div',
+                { className: 'mh-pet-rows' },
+                shown.map((candidate) =>
+                  h(
+                    'div',
+                    { className: 'mh-row', key: candidate.key },
+                    h(
+                      'div',
+                      { className: 'mh-model' },
+                      h('div', { className: 'mh-model-name' }, candidate.model),
+                      h(
+                        'div',
+                        { className: 'mh-model-id' },
+                        candidate.provider,
+                        candidate.latencyMs ? ` · ${candidate.latencyMs}ms` : '',
+                        candidate.tier && candidate.tier !== 'unknown' ? ` · ${candidate.tier}` : '',
+                      ),
+                    ),
+                    h(
+                      'span',
+                      { className: 'mh-badge ' + (candidate.usable === false ? 'mh-warn' : 'mh-ok') },
+                      candidate.usable === false
+                        ? t(candidate.reason === 'offline' ? 'petOffline' : 'petDeepFail')
+                        : t('stateOk'),
+                    ),
+                    h(
+                      'button',
+                      {
+                        className: 'mh-switch',
+                        role: 'switch',
+                        'aria-checked': selected.has(candidate.key) ? 'true' : 'false',
+                        disabled: busy,
+                        title: selected.has(candidate.key) ? t('petOn') : t('petOff'),
+                        onClick: () => toggle(candidate.key),
+                      },
+                      h('span', { className: 'mh-knob' }),
+                    ),
+                  ),
+                ),
+                sorted.length > shown.length
+                  ? h(
+                      'div',
+                      { className: 'mh-pool-more' },
+                      h(
+                        'button',
+                        { type: 'button', className: 'mh-btn', onClick: () => setLimit(limit + 300) },
+                        t('poolShowMore', { rest: sorted.length - shown.length }),
+                      ),
+                    )
+                  : null,
+              ),
+      )
+    }
+
+    // [@ 2026-11-09T13:52:00+08:00 | 侧桥面板,候选来源,实测按钮 | 项目 | client.js#L678-L782]
+    // 「侧桥」区：模型健康的候选池同时对外提供一个 OpenAI 兼容接口（/bridge/v1）。
+    // 之前它只在后台跑、页面上看不见，用户会以为「没接上」。这里只读展示候选数、
+    // 本次运行的真实调用计数，外加一个真发请求的测试按钮——不另立「能不能用」的判据，
+    // 候选数直接来自 /bridge/stats（后端就是 petCandidates()）。
+    function BridgePanel(props) {
+      const t = props.t ?? ((key) => key)
+      const [data, setData] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [result, setResult] = useState(null)
+      const [error, setError] = useState('')
 
       const load = useCallback(async () => {
         try {
-          setData(await request('/pet'))
+          setData(await request('/bridge/stats'))
           setError('')
         } catch (failure) {
           setError(String(failure.message ?? failure))
@@ -557,21 +1088,16 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         load()
+        const timer = setInterval(load, 30000)
+        return () => clearInterval(timer)
       }, [load])
 
-      const save = async (models) => {
+      const test = async () => {
         setBusy(true)
-        setNotice('')
+        setResult(null)
         try {
-          const out = await request('/pet', { method: 'POST', body: JSON.stringify({ models }) })
-          const selected = Array.isArray(out?.selected) ? out.selected : models
-          setData((prev) => ({
-            candidates: out?.candidates ?? prev?.candidates ?? [],
-            selected,
-            available: out?.available ?? prev?.available ?? [],
-          }))
-          setError('')
-          setNotice(t('petSaved', { n: selected.length }))
+          setResult(await request('/bridge/test', { method: 'POST', body: '{}' }))
+          await load()
         } catch (failure) {
           setError(String(failure.message ?? failure))
         } finally {
@@ -579,99 +1105,54 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const selected = data?.selected ?? []
-      const available = new Set(data?.available ?? [])
-      const candidates = data?.candidates ?? []
-      // 已勾选但这一轮检测掉出候选的也要列出来：不然用户看不到「我选的那个现在坏了」
-      const kept = selected.filter((key) => !candidates.some((item) => item.key === key))
-      const toggle = (key) => {
-        const next = selected.includes(key) ? selected.filter((item) => item !== key) : [...selected, key]
-        save(next)
-      }
-
+      const providers = data?.providers ?? []
       return h(
         'div',
-        { className: 'mh-card', key: 'pet-pool' },
+        { className: 'mh-card', key: 'bridge' },
         h(
           'div',
           { className: 'mh-card-head' },
           h(
             'div',
             { style: { minWidth: 0 } },
-            h('div', { className: 'mh-provider' }, t('petTitle')),
-            h(
-              'div',
-              { className: 'mh-pmeta' },
-              t('petSubtitle'),
-              selected.length > 0 ? ` · ${t('petCount', { n: selected.length, ok: available.size })}` : '',
-            ),
-            h('div', { className: 'mh-pmeta' }, t('petRule')),
+            h('div', { className: 'mh-provider' }, t('bridgeTitle')),
+            h('div', { className: 'mh-pmeta' }, t('bridgeSubtitle')),
           ),
+          h('button', { className: 'mh-btn mh-btn-sm', disabled: busy, onClick: test }, busy ? t('bridgeTesting') : t('bridgeTest')),
         ),
         error ? h('div', { className: 'mh-pmeta mh-error', style: { padding: '0 14px 10px' } }, error) : null,
-        notice ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 10px' } }, notice) : null,
-        candidates.length === 0 && kept.length === 0
-          ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 12px' } }, t('petEmpty'))
-          : // 检测通过的模型可能几十个（实测 57 个），不限高会把下面的厂商清单整个顶出屏幕
-            h(
+        data
+          ? h(
               'div',
-              { className: 'mh-pet-rows' },
-              candidates.map((candidate) =>
-                h(
-                  'div',
-                  { className: 'mh-row', key: candidate.key },
-                  h(
-                    'div',
-                    { className: 'mh-model' },
-                    h('div', { className: 'mh-model-name' }, candidate.model),
-                    h(
-                      'div',
-                      { className: 'mh-model-id' },
-                      candidate.provider,
-                      candidate.latencyMs ? ` · ${candidate.latencyMs}ms` : '',
-                    ),
-                  ),
-                  h('span', { className: 'mh-badge mh-ok' }, t('stateOk')),
-                  h(
-                    'button',
-                    {
-                      className: 'mh-switch',
-                      role: 'switch',
-                      'aria-checked': selected.includes(candidate.key) ? 'true' : 'false',
-                      disabled: busy,
-                      title: selected.includes(candidate.key) ? t('petOn') : t('petOff'),
-                      onClick: () => toggle(candidate.key),
-                    },
-                    h('span', { className: 'mh-knob' }),
-                  ),
-                ),
+              { style: { padding: '0 14px 12px' } },
+              h('div', { className: 'mh-pmeta' }, t('bridgeHealthy', { n: data.healthy ?? 0, p: providers.length })),
+              h('div', { className: 'mh-pmeta' }, t('bridgeCalls', { calls: data.calls ?? 0, ok: data.ok ?? 0, fail: data.failed ?? 0 })),
+              (data.toolRequests ?? 0) > 0 ? h('div', { className: 'mh-pmeta' }, t('bridgeTools', { req: data.toolRequests, n: data.toolCalls ?? 0 })) : null,
+              h(
+                'div',
+                { className: 'mh-pmeta' },
+                data.lastModel
+                  ? t('bridgeLast', { model: data.lastModel, time: formatTime(data.lastAt) }) + (data.lastLatencyMs ? ` · ${data.lastLatencyMs}ms` : '')
+                  : t('bridgeLastNone'),
               ),
-              kept.map((key) =>
-                h(
-                  'div',
-                  { className: 'mh-row', key: 'kept:' + key },
-                  h(
+              providers.length
+                ? h(
                     'div',
-                    { className: 'mh-model' },
-                    h('div', { className: 'mh-model-name' }, key.split('/').slice(1).join('/') || key),
-                    h('div', { className: 'mh-model-id' }, key.split('/')[0], ` · ${t('petKept')}`),
-                  ),
-                  h('span', { className: 'mh-badge mh-warn' }, t('petUnavailable')),
-                  h(
-                    'button',
-                    {
-                      className: 'mh-switch',
-                      role: 'switch',
-                      'aria-checked': 'true',
-                      disabled: busy,
-                      title: t('petOff'),
-                      onClick: () => toggle(key),
-                    },
-                    h('span', { className: 'mh-knob' }),
-                  ),
-                ),
-              ),
-            ),
+                    { className: 'mh-pmeta', style: { marginTop: 6, lineHeight: 1.7 } },
+                    t('bridgeProviders') + '：' + providers.slice(0, 7).map((p) => `${p.name} ${p.count}`).join(' · '),
+                  )
+                : null,
+            )
+          : null,
+        result
+          ? h(
+              'div',
+              { className: `mh-pmeta${result.ok ? '' : ' mh-error'}`, style: { padding: '0 14px 12px' } },
+              result.ok
+                ? t('bridgeTestOk', { model: result.model, ms: result.latencyMs ?? 0, content: result.content || '（空）' })
+                : t('bridgeTestFail', { model: result.model || '-', error: result.error || '-' }),
+            )
+          : null,
       )
     }
 
@@ -689,7 +1170,7 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    // [@ 2026-10-22T03:26:00+08:00 | Auto模型按钮,输入框模型区,自动换模型开关 | 项目 | E:/DSH-model-health/client.js#L500-L540 | 关联:index.js#auto-mode,failover.js#setAuto]
+    // [@ 2026-10-22T03:26:00+08:00 | Auto模型按钮,输入框模型区,自动换模型开关 | 项目 | client.js#L500-L540 | 关联:index.js#auto-mode,failover.js#setAuto]
     // 输入框模型选择区里的「自动」开关：开启后该会话由 failover 全权接管路由，
     // 任何模型故障都自动换下一个可用模型继续跑，用户不需要选具体模型。
     function AutoModelSwitch(props) {
@@ -701,9 +1182,51 @@ window.__ModuleLoader__.load({
         ownerProps.session?.id ??
         ownerProps.ownerSessionId
       const [enabled, setEnabled] = useState(false)
-      // 桌宠工作区的会话：Auto 由插件强制接管，按钮不可关、官方选择器常锁
+      // 外部应用工作区的会话：Auto 由插件强制接管，按钮不可关、官方选择器常锁
       const [petSession, setPetSession] = useState(false)
       const [busy, setBusy] = useState(false)
+      // 输入框工具条太窄时折叠成状态点：宽度自适应，绝不挤压宿主自己的控件。
+      const [compact, setCompact] = useState(false)
+      const seatRef = useRef(null)
+
+      useEffect(() => {
+        const el = seatRef.current
+        if (!el) return undefined
+        const measure = () => {
+          try {
+            // 取「我们所在工具条」的宽度。宿主在窄窗口下会先缩模型名，
+            // 我们再进一步缩成圆点，顺序与宿主一致。
+            const bar = el.parentElement?.parentElement ?? el.parentElement
+            const width = bar?.getBoundingClientRect?.().width ?? 0
+            setCompact(width > 0 && width < 360)
+          } catch {
+            setCompact(false)
+          }
+        }
+        measure()
+        let observer
+        try {
+          const bar = el.parentElement?.parentElement ?? el.parentElement
+          if (bar && typeof ResizeObserver === 'function') {
+            observer = new ResizeObserver(measure)
+            observer.observe(bar)
+          }
+        } catch {}
+        const onResize = () => measure()
+        try {
+          window.addEventListener('resize', onResize)
+        } catch {}
+        const timer = setInterval(measure, 2000)
+        return () => {
+          try {
+            observer?.disconnect()
+          } catch {}
+          try {
+            window.removeEventListener('resize', onResize)
+          } catch {}
+          clearInterval(timer)
+        }
+      }, [sessionId])
 
       useEffect(() => {
         if (!sessionId) return undefined
@@ -715,11 +1238,13 @@ window.__ModuleLoader__.load({
               if (alive) setEnabled(payload?.enabled === true)
             })
             .catch(() => {})
-          // 这个会话是不是桌宠工作区的：决定下面按钮能不能关、选择器锁不锁
+          // 这个会话是不是被某个「受管池」接管：决定下面按钮能不能关、选择器锁不锁
           request('/pet-scope?sessionId=' + q)
             .then((payload) => {
               if (!alive) return
-              setPetSession(payload?.pet === true)
+              // forced = 该池要求强制 Auto（autoMode）或硬隔离（enforce）。
+              // 没有配置任何池时服务端返回 forced:false，宿主行为与原生完全一致。
+              setPetSession(payload?.forced === true || payload?.pet === true)
               // 排障：把这个判定结果留给信标，报「还是能手动关」时一眼看出是服务没取到、会话没查到、还是路径没对上
               try {
                 window.__MH_PET_SCOPE__ = payload
@@ -728,8 +1253,8 @@ window.__ModuleLoader__.load({
             .catch(() => {})
         }
         read()
-        // [@ 2026-10-29T00:52:00+08:00 | Auto状态轮询,桌宠会话强制开启UI不同步 | 修复 | E:/DSH-model-health/client.js#L690-L715]
-        // 服务端会把桌宠工作区的会话强制置为 Auto（failover 里的 pool pin），
+        // [@ 2026-10-29T00:52:00+08:00 | Auto状态轮询,外部应用会话强制开启UI不同步 | 修复 | client.js#L690-L715]
+        // 服务端会把外部应用工作区的会话强制置为 Auto（failover 里的 pool pin），
         // 只在挂载时读一次的话按钮会一直显示「关」、下面那条锁选择器的规则也不会触发。
         // 所以补一个轻量轮询（4s，页面隐藏时跳过）+ 回到窗口时立刻刷新。
         const timer = setInterval(() => {
@@ -769,15 +1294,15 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, enabled, busy])
 
-      // [@ 2026-10-24T01:50:00+08:00 | Auto开启锁定模型选择器,关闭才可手选 | 项目 | E:/DSH-model-health/client.js#L520-L580]
+      // [@ 2026-10-24T01:50:00+08:00 | Auto开启锁定模型选择器,关闭才可手选 | 项目 | client.js#L520-L580]
       // 用户明确要求：Auto 开着时不允许手动选模型，只有关掉 Auto 才能选。
       // 官方选择器不是我们的组件，只能在 DOM 上锁：pointer-events + aria-disabled + title 提示，
       // 并在捕获阶段拦掉 mousedown/click（键盘/程序触发也一并挡住）。
       useEffect(() => {
         const hint = typeof t === 'function' ? t(petSession ? 'autoForcedHint' : 'autoLockHint') : 'Auto 模式已开启'
-        // 桌宠工作区的会话常锁：即使 Auto 被关掉也不解锁（模型来源只能是桌宠池）
+        // 外部应用工作区的会话常锁：即使 Auto 被关掉也不解锁（模型来源只能是外部应用池）
         const locked = enabled || petSession
-        // [@ 2026-10-29T00:58:00+08:00 | 选择器定位改槽位容器,按钮非button | 修复 | E:/DSH-model-health/client.js#L723-L734]
+        // [@ 2026-10-29T00:58:00+08:00 | 选择器定位改槽位容器,按钮非button | 修复 | client.js#L723-L734]
         // 两条实测教训：
         //   1) 旧代码优先找 .wq12jW_trigger —— 该类名在当前构建里已不存在（asar 0 命中），锁静默失效；
         //   2) 选择器触发器不一定是 <button>（客户端信标的全局扫描里就没有它），所以按槽位容器锁最稳：
@@ -813,6 +1338,12 @@ window.__ModuleLoader__.load({
             trigger.setAttribute('title', trigger.dataset.mhTitleSaved)
             delete trigger.dataset.mhTitleSaved
           }
+          if (trigger.dataset.mhTabSaved) {
+            trigger.setAttribute('tabindex', trigger.dataset.mhTabSaved)
+            delete trigger.dataset.mhTabSaved
+          } else {
+            trigger.removeAttribute('tabindex')
+          }
           trigger.style.pointerEvents = ''
           trigger.style.opacity = ''
           trigger.style.cursor = ''
@@ -825,9 +1356,11 @@ window.__ModuleLoader__.load({
             return
           }
           if (!trigger.dataset.mhTitleSaved) trigger.dataset.mhTitleSaved = trigger.getAttribute('title') || ''
+          if (!trigger.dataset.mhTabSaved) trigger.dataset.mhTabSaved = trigger.getAttribute('tabindex') || ''
           trigger.setAttribute('aria-disabled', 'true')
           trigger.setAttribute('data-mh-locked', '1')
           trigger.setAttribute('title', hint)
+          trigger.setAttribute('tabindex', '-1')
           trigger.style.pointerEvents = 'none'
           trigger.style.opacity = '0.55'
           trigger.style.cursor = 'not-allowed'
@@ -845,10 +1378,14 @@ window.__ModuleLoader__.load({
         if (!locked) return undefined
         document.addEventListener('mousedown', block, true)
         document.addEventListener('click', block, true)
-        const timer = setInterval(sync, 1500)
+        // 键盘路径同样要堵：聚焦后按 Enter/Space 能打开原生下拉，
+        // 只堵鼠标等于「锁了但没锁全」。tabindex 已置 -1，这里再兜一层。
+        document.addEventListener('keydown', block, true)
+        const timer = setInterval(sync, 800)
         return () => {
           document.removeEventListener('mousedown', block, true)
           document.removeEventListener('click', block, true)
+          document.removeEventListener('keydown', block, true)
           clearInterval(timer)
           unlock(findTrigger())
         }
@@ -859,14 +1396,96 @@ window.__ModuleLoader__.load({
         'button',
         {
           type: 'button',
-          className: 'mh-auto-model',
+          ref: seatRef,
+          className: compact ? 'mh-auto-model mh-auto-compact' : 'mh-auto-model',
             'aria-pressed': enabled || petSession ? 'true' : 'false',
+            'aria-label': petSession
+              ? t('autoForcedHint')
+              : enabled
+                ? t('autoOnHint')
+                : t('autoOffHint'),
             title: petSession ? t('autoForcedHint') : enabled ? t('autoOnHint') : t('autoOffHint'),
             disabled: busy || petSession,
             onClick: toggle,
         },
         h('span', { className: 'mh-auto-dot' }),
-        t('autoLabel'),
+        h('span', { className: 'mh-auto-label' }, t('autoLabel')),
+      )
+    }
+
+    // 会话内「模型已自动切换」提示。
+    // 落点固定在输入框上方的 dock，不占工具条横向空间 ⇒ 不会遮挡任何宿主控件。
+    // 只在最近真的发生过切换时出现，且可点掉；绝不常驻。
+    function SwitchNotice(props) {
+      const ownerProps = props ?? {}
+      const t = ownerProps.t ?? ((key) => key)
+      const sessionId = ownerProps.sessionId ?? ownerProps.session?.sessionId ?? ownerProps.session?.id
+      const [row, setRow] = useState(null)
+      const [dismissedAt, setDismissedAt] = useState(0)
+
+      useEffect(() => {
+        if (!sessionId) return undefined
+        let alive = true
+        const read = () => {
+          request('/switch-status?sessionId=' + encodeURIComponent(String(sessionId)))
+            .then((payload) => {
+              if (alive) setRow(payload?.last ?? null)
+            })
+            .catch(() => {})
+        }
+        read()
+        const timer = setInterval(() => {
+          try {
+            if (document.visibilityState === 'hidden') return
+          } catch {}
+          read()
+        }, 3000)
+        const onVisible = () => read()
+        try {
+          window.addEventListener('focus', onVisible)
+        } catch {}
+        return () => {
+          alive = false
+          clearInterval(timer)
+          try {
+            window.removeEventListener('focus', onVisible)
+          } catch {}
+        }
+      }, [sessionId])
+
+      if (!sessionId || !row) return null
+      const fresh = typeof row.at === 'number' && Date.now() - row.at < 120_000
+      if (!fresh || row.at <= dismissedAt) return null
+      const modelOf = (text) => {
+        const value = String(text ?? '')
+        const cut = value.lastIndexOf('/')
+        return cut > 0 ? value.slice(cut + 1) : value
+      }
+      const from = modelOf(row.from)
+      const to = modelOf(row.to)
+      const blocked = row.kind === 'blocked' || row.blocked === true
+      const label = blocked
+        ? t('switchBlocked')
+        : from && to
+          ? t('switchDone', { from, to })
+          : t('switchDoneSimple')
+      const detail = blocked
+        ? `${row.pool ?? ''} ${row.why ?? ''}`.trim()
+        : `${row.code ?? ''} ${row.pool ?? ''} ${row.from ?? ''} → ${row.to ?? ''}`.trim()
+      return h(
+        'div',
+        { className: 'mh-switchbar' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'mh-switch-chip',
+            'data-tone': blocked ? 'warn' : 'info',
+            title: detail,
+            onClick: () => setDismissedAt(Date.now()),
+          },
+          h('span', { className: 'mh-switch-text' }, label),
+        ),
       )
     }
 
@@ -1074,6 +1693,20 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('conversation.composer.dock', () =>
           ctx.slots.register({ name: 'conversation.composer.dock', id: 'model-health-auto', order: 999 }, () => h(AutoProbe)),
+        )
+
+        // 「已自动切换」提示：dock 区（输入框上方），与工具条互不争位。
+        ctx.slots.inject('conversation.composer.dock', () =>
+          ctx.slots.register(
+            {
+              name: 'conversation.composer.dock',
+              id: 'model-health-switch-notice',
+              order: 998,
+              locale: NS,
+              inject: (sessionId) => ({ sessionId }),
+            },
+            (ownerProps = {}) => h(SwitchNotice, { ...ownerProps, t }),
+          ),
         )
 
         // 「自动」按钮的落点：**绝不能**用 conversation.input.model。

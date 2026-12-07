@@ -1,0 +1,21 @@
+# dependencies
+node_modules/
+
+# local state / caches / backups
+*.bak
+*.bak-*
+*.orig
+*.rej
+.local/
+state.json
+*.log
+*.jsonl
+
+# build/test noise
+coverage/
+.DS_Store
+Thumbs.db
+
+# local deployment notes (contain machine-specific paths, vendor names, counts)
+LOCAL-NOTES.md
+RESTART-OP.md
