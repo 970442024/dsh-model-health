@@ -1726,7 +1726,9 @@ window.__ModuleLoader__.load({
                     {
                       name,
                       id: 'model-health-auto-model',
-                      order: 900,
+                      // 必须靠左：这一排随窗口变窄整体溢出、从右往左被裁掉。
+                      // 原先 order 900（排最后）在 1296px 窗口下直接看不见「自动」。
+                      order: 100,
                       locale: NS,
                       inject: (sessionId) => ({ sessionId }),
                     },
