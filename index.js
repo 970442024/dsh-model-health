@@ -3341,7 +3341,20 @@ export function apply(ctx, entryConfig = {}) {
   }
 
   // 进程内契约的运行时自证（在 /v1/status 的 service 字段里回读）
-  let contractSelfCheck = { provided: false, sameInstance: false, error: null }
+  let contractApi = null
+  let contractSelfCheck = { provided: false, error: null }
+  const contractServiceStatus = () => {
+    const out = { name: 'modelHealth', provided: contractSelfCheck.provided, live: false, sameInstance: false, error: contractSelfCheck.error }
+    if (!contractApi) return out
+    try {
+      const live = ctx.get('modelHealth')
+      out.live = live !== undefined
+      out.sameInstance = live === contractApi
+    } catch (error) {
+      out.error = String(error?.message ?? error)
+    }
+    return out
+  }
 
   ctx.effect(() => {
     const dispose = ctx.webServer.register({
@@ -3360,9 +3373,11 @@ export function apply(ctx, entryConfig = {}) {
             ok: true,
             protocol: PROTOCOL,
             version: PLUGIN_VERSION,
-            // 进程内契约的落地自证：provide 调用成功 + ctx.get 读回同一实例。
+            // 进程内契约的落地自证：provide 调用成功 + 请求时 ctx.get 读回同一实例。
             // 其它插件 inject: ['modelHealth'] 能不能拿到，取决于这两项。
-            service: { name: 'modelHealth', ...contractSelfCheck },
+            // 注意：apply 期间 fiber 还没 ACTIVE，cordis 的 strict `get` 会返回 undefined，
+            // 所以同一性必须在请求时（fiber 已 ACTIVE）才算数。
+            service: contractServiceStatus(),
             progress: { ...progress },
             running: Boolean(running),
             lastRunAt: state.lastRunAt,
@@ -3520,20 +3535,12 @@ export function apply(ctx, entryConfig = {}) {
         bridge: () => ({ ok: true, enabled: settings.bridge?.enabled !== false, pool: settings.bridge?.pool ?? '' }),
       })
       ctx.provide('modelHealth', api)
-      const readBack = (() => {
-        try {
-          return ctx.get('modelHealth')
-        } catch (error) {
-          return { __error: String(error?.message ?? error) }
-        }
-      })()
-      contractSelfCheck = readBack?.__error
-        ? { provided: true, sameInstance: false, error: readBack.__error }
-        : { provided: true, sameInstance: readBack === api, error: null }
-      ctx.logger?.info?.('model-health: 已提供 ctx.modelHealth（v' + PLUGIN_VERSION + '，回读同一实例：' + contractSelfCheck.sameInstance + '）')
+      contractApi = api
+      contractSelfCheck = { provided: true, error: null }
+      ctx.logger?.info?.('model-health: 已提供 ctx.modelHealth（v' + PLUGIN_VERSION + '）')
     }
   } catch (error) {
-    contractSelfCheck = { provided: false, sameInstance: false, error: String(error?.message ?? error) }
+    contractSelfCheck = { provided: false, error: String(error?.message ?? error) }
     ctx.logger?.warn?.('model-health: ctx.provide(modelHealth) 失败：' + String(error?.message ?? error))
   }
 

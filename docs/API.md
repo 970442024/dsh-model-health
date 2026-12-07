@@ -86,7 +86,7 @@ export function apply(ctx) {
   "ok": true,
   "protocol": "dsh.model-health/1",
   "version": "0.2.0",
-  "service": { "name": "modelHealth", "provided": true, "sameInstance": true, "error": null },
+  "service": { "name": "modelHealth", "provided": true, "live": true, "sameInstance": true, "error": null },
   "progress": { "active": false, "total": 0, "done": 0, "phase": "idle" },
   "running": false,
   "catalog": { "providers": 27, "models": 256 },
@@ -98,8 +98,10 @@ export function apply(ctx) {
 ```
 
 `service` 是进程内契约的运行时自证：`provided` 表示 `ctx.provide('modelHealth')` 调用成功，
-`sameInstance` 表示 `ctx.get('modelHealth')` 读回的就是同一个对象（其它插件 `inject` 拿到的也是它）。
-两项都为 `true` 才说明 `inject: ['modelHealth']` 可用；`provided:false` 时 `error` 会写明原因。
+`live` 表示此刻 `ctx.get('modelHealth')` 能读到服务，`sameInstance` 表示读回的就是同一个对象
+（其它插件 `inject` 拿到的也是它）。`live && sameInstance` 都为 `true` 才说明 `inject: ['modelHealth']`
+可用；`provided:false` 时 `error` 会写明原因。同一性在请求时计算：插件加载期间 fiber 尚未 ACTIVE，
+cordis 的 `get` 会按 strict 语义返回 `undefined`，那一刻做判断会得到假阴性。
 
 ### 3.2 `GET /models?pool=&healthy=1`
 
@@ -126,7 +128,8 @@ export function apply(ctx) {
 ```
 
 - `healthy=1` 只返回 `usable` 的行（`enabled && inPool`）。
-- `pool=<name>` 只统计该池内的模型；`inPool` 会反映这一点。
+- `pool=<name>` 不裁掉行，而是把池外模型标成 `inPool:false`（面板需要看到全量目录）；
+  想要「池内且可用」就同时带 `healthy=1`。
 - `state ∈ { ok, error, invalid, throttled, timeout, unknown }`。
   `unknown` 表示「这次测不了」（网络/基础设施），**它不会被当成模型坏掉**。
 
