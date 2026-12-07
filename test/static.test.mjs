@@ -134,6 +134,8 @@ test('inherited Auto records are pruned so state.json cannot grow forever', () =
   const text = code('failover.js')
   assert.ok(text.includes('MAX_AUTO_ENTRIES'), 'Auto records need an upper bound')
   assert.ok(/30 \* 24 \* 60 \* 60 \* 1000/.test(text), 'stale Auto records must expire')
+  // Reading status must not report 0 right after a restart: hydrate is lazy.
+  assert.ok(text.includes('hydrate({ persist: false })'), 'status must hydrate without writing to disk')
 })
 
 test('no shipped source contains an absolute drive path or credential literal', () => {

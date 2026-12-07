@@ -310,7 +310,10 @@ export function createFailover(ctx, deps = {}) {
   }
 
   // state 是异步读盘的（index.js 里 ensureLoaded 可能晚于本插件激活），所以惰性补一次。
-  function hydrate() {
+  // 读接口（/v1/status、/failover）也要调它，但那些调用不该顺手改盘，
+  // 所以给一个 persist 开关：只有真正处理请求/写配置时才落盘。
+  function hydrate(options) {
+    const persistChanges = options?.persist !== false
     if (hydrated) return
     hydrated = true
     const saved = currentState()?.autoMode
@@ -339,7 +342,7 @@ export function createFailover(ctx, deps = {}) {
     }
     if (pruned > 0) {
       logger?.info?.(`[model-health] failover: 清理 ${pruned} 个过期会话的 Auto 记录`)
-      persist()
+      if (persistChanges) persist()
     }
     if (autoMode.size > 0) logger?.info?.(`[model-health] failover: 恢复 ${autoMode.size} 个会话的 Auto 模式`)
   }
@@ -2137,6 +2140,9 @@ export function createFailover(ctx, deps = {}) {
 
   function status() {
     const now = Date.now()
+    // 读状态也要把落盘的 Auto 表装回来，否则刚启动、还没发过请求时
+    // /v1/status 会显示 autoSessions: 0，看起来像「所有会话的 Auto 都丢了」。
+    hydrate({ persist: false })
     return {
       enabled: cfg.enabled !== false,
       allowCrossProvider: cfg.allowCrossProvider === true,
