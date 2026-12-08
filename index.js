@@ -866,7 +866,10 @@ export function apply(ctx, entryConfig = {}) {
     const seen = new Set(rows.map((item) => item.key))
     for (const provider of ctx.llm.listProviders()) {
       const record = state.providers?.[provider.id]
-      for (const modelId of record?.disabled ?? []) {
+      // 只补回「用户手动关掉」的模型。自动因探测失败关掉的模型不该出现在这里：
+      // 它们本来就不是「可用模型」，列出来只会让 46 个可用变成几百行灰的。
+      for (const modelId of record?.manual ?? []) {
+        if (!(record?.disabled ?? []).includes(modelId)) continue
         const key = petKey(provider.id, modelId)
         if (seen.has(key)) continue
         const health = record.models?.[modelId]
