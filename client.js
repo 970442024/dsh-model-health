@@ -499,7 +499,7 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
 }
 /* 自动按钮菜单：会话级模型池选择。挂在按钮上方，样式只用主题变量，跟随明暗主题。 */
 .mh-auto-wrap { position:relative; display:inline-flex; flex:0 0 auto; min-width:0; }
-.mh-auto-menu { position:absolute; bottom:calc(100% + 8px); left:0; z-index:60; width:272px;
+.mh-auto-menu { position:fixed; z-index:60; width:272px;
   max-height:min(60vh, 340px); overflow:auto; padding:6px; box-sizing:border-box;
   border-radius:12px; border:1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
@@ -1619,6 +1619,8 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
       const [bound, setBound] = useState(null)
       const [resolvedPool, setResolvedPool] = useState(null)
       const [menuBusy, setMenuBusy] = useState(false)
+      // 菜单用 fixed 定位并按按钮实时测量：输入框工具条常常带 overflow，absolute 会被裁掉。
+      const [menuPos, setMenuPos] = useState(null)
       // 输入框工具条太窄时折叠成状态点：宽度自适应，绝不挤压宿主自己的控件。
       const [compact, setCompact] = useState(false)
       const seatRef = useRef(null)
@@ -1740,6 +1742,18 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
       const openMenu = useCallback(async () => {
         if (busy) return
         const next = !menuOpen
+        if (next) {
+          try {
+            const rect = seatRef.current?.getBoundingClientRect?.()
+            if (rect) {
+              const width = 272
+              setMenuPos({
+                left: Math.max(8, Math.min(rect.left, (window.innerWidth || 1024) - width - 8)),
+                bottom: Math.max(8, (window.innerHeight || 768) - rect.top + 8),
+              })
+            }
+          } catch {}
+        }
         setMenuOpen(next)
         if (!next) return
         try {
@@ -1791,8 +1805,15 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
           } catch {}
           setMenuOpen(false)
         }
+        const close = () => setMenuOpen(false)
         document.addEventListener('mousedown', onDown, true)
-        return () => document.removeEventListener('mousedown', onDown, true)
+        window.addEventListener('resize', close)
+        window.addEventListener('scroll', close, true)
+        return () => {
+          document.removeEventListener('mousedown', onDown, true)
+          window.removeEventListener('resize', close)
+          window.removeEventListener('scroll', close, true)
+        }
       }, [menuOpen])
 
       // [@ 2026-10-24T01:50:00+08:00 | Auto开启锁定模型选择器,关闭才可手选 | 项目 | client.js#L520-L580]
@@ -1921,7 +1942,7 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         menuOpen
           ? h(
               'div',
-              { className: 'mh-auto-menu', role: 'menu' },
+              { className: 'mh-auto-menu', role: 'menu', style: menuPos ? { left: menuPos.left, bottom: menuPos.bottom } : undefined },
               h(
                 'div',
                 { className: 'mh-auto-menu-head' },
