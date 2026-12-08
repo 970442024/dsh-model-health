@@ -31,6 +31,10 @@ window.__ModuleLoader__.load({
         autoMenuCurrent: '当前',
         autoMenuPoolMeta: '{n} 个模型',
         autoMenuForced: '强制自动',
+        autoMenuForcedRow: '受管池强制接管',
+        autoMenuForcedHint:
+          '本会话被受管模型池强制接管（该池打开了「强制自动切换」或「拦截池外模型」），所以这里不能切。要自己控制，请到「模型池」把该池的这两个开关关掉。',
+        autoMenuSwitchHint: '点这一行即可开关本会话的自动换模型；开启时官方模型选择器会被锁定，关掉后恢复手动选择。',
         autoMenuEmpty: '还没有模型池。可在下方「模型池」区新建后回到这里选择。',
         autoMenuHint: '选中池后，本会话只在该池内自动切换；「跟随默认」按默认池与工作区规则解析。',
         autoLockHint: '自动模式已开启：模型由插件接管，关闭「自动」后才能手动选择模型',
@@ -222,6 +226,10 @@ window.__ModuleLoader__.load({
         autoMenuCurrent: 'current',
         autoMenuPoolMeta: '{n} models',
         autoMenuForced: 'forced',
+        autoMenuForcedRow: 'forced by a pool',
+        autoMenuForcedHint:
+          'A managed model pool forces this session (that pool has “force auto” or “block outside models” on), so it cannot be switched here. Turn those two switches off for that pool under “Model pools” to take control back.',
+        autoMenuSwitchHint: 'Click this row to turn auto switching on or off for this session. While it is on the official model picker stays locked; turn it off to pick a model yourself.',
         autoMenuEmpty: 'No pool yet. Create one in the “Model pools” section below, then come back.',
         autoMenuHint: 'Once a pool is chosen, this session only switches inside it. “Follow default” resolves via the default pool and workspace rules.',
         autoLockHint: 'Auto mode is on: the model is managed for you. Turn Auto off to pick a model manually',
@@ -571,6 +579,19 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
 .mh-auto-item-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .mh-auto-item-meta { flex:none; font-size:11px; color: var(--dsw-alias-label-tertiary); }
 .mh-auto-item[data-active='1'] .mh-auto-item-meta { color: inherit; }
+/* 开关本体：这一行是「开/关」而不是「选一项」，所以画一个真开关，
+   否则只看得到一行灰字（已关闭），用户会以为这里没有可点的控件。 */
+.mh-auto-item-state { flex:none; display:inline-flex; align-items:center; gap:8px; }
+.mh-auto-switch { position:relative; flex:none; width:30px; height:17px; border-radius:999px;
+  background: var(--dsw-alias-fill-l2); border:1px solid var(--dsw-alias-border-l2);
+  box-sizing:border-box; transition: background .15s ease, border-color .15s ease; }
+.mh-auto-switch[data-on='1'] {
+  background: var(--dsw-static-deepseek-500, #4d6bfe);
+  border-color: var(--dsw-static-deepseek-500, #4d6bfe); }
+.mh-auto-knob { position:absolute; top:2px; left:2px; width:11px; height:11px; border-radius:50%;
+  background: var(--dsw-alias-bg-layer-1, #fff); transition: transform .15s ease; }
+.mh-auto-switch[data-on='1'] .mh-auto-knob { transform: translateX(13px); }
+.mh-auto-switch[data-forced='1'] { opacity:.65; }
 .mh-auto-empty { padding:6px 8px; font-size:11px; line-height:1.6; color: var(--dsw-alias-label-tertiary); }
 /* 会话内「模型已自动切换」提示：只在真的切换过之后出现，12 秒后自动收起。
    放在输入框上方的 dock 区，不占输入框工具条的横向空间，因此不会遮挡任何按钮。 */
@@ -1904,7 +1925,10 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
               if (!alive) return
               // forced = 该池要求强制 Auto（autoMode）或硬隔离（enforce）。
               // 没有配置任何池时服务端返回 forced:false，宿主行为与原生完全一致。
-              setPetSession(payload?.forced === true || payload?.pet === true)
+              // 注意：**不能**把兼容字段 `pet` 也算进来 —— 0.3.2 起默认池也会返回
+              // pet:true（那是给外部应用老客户端探活用的）。把它当「被接管」会让
+              // 每个会话的「自动」开关都变灰不可点、选择器一直被锁（0.3.2 实测问题）。
+              setPetSession(payload?.forced === true)
               // 排障：把这个判定结果留给信标，报「还是能手动关」时一眼看出是服务没取到、会话没查到、还是路径没对上
               try {
                 window.__MH_PET_SCOPE__ = payload
@@ -2171,21 +2195,37 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                 'div',
                 { className: 'mh-auto-menu-head' },
                 h('span', null, t('autoMenuTitle')),
-                h('span', null, enabled ? t('autoMenuOn') : t('autoMenuOff')),
+                h('span', null, petSession ? t('autoMenuForcedRow') : enabled ? t('autoMenuOn') : t('autoMenuOff')),
               ),
               h(
                 'button',
                 {
                   type: 'button',
                   className: 'mh-auto-item',
-                  role: 'menuitemcheckbox',
-                  'aria-checked': enabled ? 'true' : 'false',
+                  role: 'switch',
+                  'aria-checked': petSession ? 'true' : enabled ? 'true' : 'false',
+                  'aria-disabled': petSession ? 'true' : undefined,
+                  title: petSession ? t('autoMenuForcedHint') : t('autoMenuSwitchHint'),
                   disabled: petSession || menuBusy,
                   onClick: toggle,
                 },
                 h('span', { className: 'mh-auto-item-name' }, t('autoMenuSwitch')),
-                h('span', { className: 'mh-auto-item-meta' }, enabled ? t('autoMenuOn') : t('autoMenuOff')),
+                h(
+                  'span',
+                  { className: 'mh-auto-item-state' },
+                  h('span', { className: 'mh-auto-item-meta' }, petSession ? t('autoMenuForced') : enabled ? t('autoMenuOn') : t('autoMenuOff')),
+                  h(
+                    'span',
+                    {
+                      className: 'mh-auto-switch',
+                      'data-on': enabled || petSession ? '1' : '0',
+                      'data-forced': petSession ? '1' : '0',
+                    },
+                    h('span', { className: 'mh-auto-knob' }),
+                  ),
+                ),
               ),
+              petSession ? h('div', { className: 'mh-auto-empty' }, t('autoMenuForcedHint')) : null,
               h('div', { className: 'mh-auto-menu-label' }, t('autoMenuPool')),
               h(
                 'button',

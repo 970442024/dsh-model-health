@@ -27,7 +27,7 @@ import {
 } from './lib/consumers.js'
 import { createForwarder, generateKey, maskKey, writeOpenAIResponse } from './lib/forwarder.js'
 
-const PLUGIN_VERSION = '0.3.2'
+const PLUGIN_VERSION = '0.3.3'
 const PROTOCOL_BASE = '/api/model-health/v1'
 
 // [@ 2026-11-07T14:05:00+08:00 | 探测流量必须逃出failover,否则健康结论记在别人头上 | 修复 | index.js#L8-L14 | 关联:failover.js#L1755]
@@ -458,6 +458,25 @@ export function apply(ctx, entryConfig = {}) {
       const hadLegacyPet = Boolean(state.pet) || Boolean(state.pools?.pet)
       // Migrate legacy state (single `pet` pool, no `pools` table) in place.
       state.pools = normalizePools(state)
+      // 0.3.3 migration: the default pool shipped with autoMode/enforce = true,
+      // and /pet-scope reports `forced = autoMode || enforce`. Effect: every
+      // unbound session was treated as "managed by a pool", so the Auto switch
+      // in the composer was rendered *disabled* while /auto-mode (which only
+      // knows the per-session map) still answered "off" — the control showed
+      // 已关闭 and could not be turned on. It also locked the host model picker.
+      // The default pool is a preference pool, so reset those two flags once.
+      // One-time: from here on the switches are the user's to set, and we never
+      // override an explicit choice again.
+      const POOL_FLAGS_VERSION = 4
+      if ((Number(state.poolFlagsVersion) || 0) < POOL_FLAGS_VERSION) {
+        const anchor = state.pools?.[SESSION_POOL]
+        if (anchor) {
+          anchor.autoMode = false
+          anchor.enforce = false
+        }
+        state.poolFlagsVersion = POOL_FLAGS_VERSION
+        void saveState().catch(() => {})
+      }
       if (!state.bindings || typeof state.bindings !== 'object' || Array.isArray(state.bindings)) state.bindings = {}
       if (!Array.isArray(state.poolRules)) state.poolRules = []
       if (!state.ranking || typeof state.ranking !== 'object') state.ranking = { overrides: {} }

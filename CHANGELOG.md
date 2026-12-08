@@ -4,7 +4,30 @@ All notable changes to this project are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.3.2] — 2026-12-08
+## [0.3.3] — 2026-12-08
+
+The Auto switch could not be operated. Two independent causes, both fixed.
+
+### Fixed
+
+- **The switch is now a switch.** The “auto switching in this session” row in the Auto
+  menu used to be a line of text (`已关闭`) with no control affordance — it *was*
+  clickable, nothing said so. It now renders a real on/off switch, carries a hint, and
+  reports `role="switch"`.
+- **A forced session no longer claims to be off.** When a managed pool forces Auto, the
+  row said `已关闭` while being disabled, which reads as a bug. It now says `强制自动` and
+  explains which two pool switches cause it.
+- **`pet` was being treated as “forced”.** `0.3.2` made `/pet-scope` report `pet: true`
+  for the default pool (a compatibility field for older external clients), and the client
+  OR-ed it into `forced`. Result: *every* session looked managed, so the Auto switch was
+  permanently disabled and the host model picker stayed locked. The client now decides on
+  `forced` only.
+- **The default pool no longer forces Auto or locks the picker.** The shipped default had
+  carried `autoMode` / `enforce` = `true` since before pools were user-configurable. Both
+  are reset to `false` **once** (`state.poolFlagsVersion`); after that the switches are the
+  user's to set and are never overridden again.
+
+
 
 One pool instead of two: the default pool *is* “all available models”, and the legacy
 `pet` pool is gone.

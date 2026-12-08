@@ -225,6 +225,30 @@ test('the default pool means every available model', () => {
   assert.ok(index.includes("error: 'the default pool has no membership list"), 'the default pool must reject membership writes')
 })
 
+test('the Auto switch stays controllable unless a pool really forces it', () => {
+  const index = code('index.js')
+  const client = code('client.js')
+  // 2026-12-08 用户实测：「自动切换显示已关闭，按钮里没办法控制开关」。
+  // 两个成因都锁在这里，任一回归都会红：
+  // ① `/pet-scope` 的兼容字段 `pet` 对默认池恒为 true，客户端把它当「被接管」⇒ 开关永远灰掉；
+  // ② 默认池出厂带 autoMode/enforce=true ⇒ forced 恒真 ⇒ 所有会话都被强制接管、选择器被锁。
+  assert.ok(
+    client.includes('setPetSession(payload?.forced === true)'),
+    'the client must decide "forced" from `forced` only, not from the legacy `pet` flag',
+  )
+  assert.equal(
+    /setPetSession\([^)]*\|\|[^)]*pet/.test(client),
+    false,
+    'the legacy `pet` flag must never make the Auto switch read-only',
+  )
+  assert.ok(index.includes('state.poolFlagsVersion'), 'the default pool flags need a one-time reset migration')
+  assert.ok(index.includes('anchor.autoMode = false'), 'the default pool must not force Auto by default')
+  assert.ok(index.includes('anchor.enforce = false'), 'the default pool must not lock the picker by default')
+  // 开关必须画成开关，并且被强制时说的是「强制」而不是「已关闭」（否则 UI 在说谎）。
+  assert.ok(client.includes('mh-auto-switch'), 'the on/off row must render a visible switch')
+  assert.ok(client.includes("petSession ? t('autoMenuForced')"), 'a forced session must say forced, not off')
+})
+
 test('the pet pool is gone; the legacy endpoint still answers', () => {
   const index = code('index.js')
   const pools = code('lib/pools.js')

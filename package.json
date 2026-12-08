@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-health",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Model health, automatic failover, and task continuation for DSH — probe every configured model, switch to a working one, resume the interrupted turn, and expose the same capability to other plugins through one documented protocol.",
   "license": "MIT",
   "type": "module",
