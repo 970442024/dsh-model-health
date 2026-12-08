@@ -20,6 +20,18 @@ window.__ModuleLoader__.load({
         autoLabel: '自动',
         autoOnHint: '自动换模型已开启：当前模型限流、额度耗尽、超时或调用失败时，会自动切到下一个可用模型并继续执行',
         autoOffHint: '点一下开启自动换模型：任何一个模型出问题（限流/额度耗尽/超时/调用失败）都自动切到可用的那个，任务不中断',
+        autoMenuTitle: '自动换模型',
+        autoMenuOn: '已开启',
+        autoMenuOff: '已关闭',
+        autoMenuSwitch: '本会话自动切换',
+        autoMenuPool: '本会话模型池',
+        autoMenuFollow: '跟随默认',
+        autoMenuDefault: '默认池',
+        autoMenuCurrent: '当前',
+        autoMenuPoolMeta: '{n} 个模型',
+        autoMenuForced: '强制自动',
+        autoMenuEmpty: '还没有模型池。可在下方「模型池」区新建后回到这里选择。',
+        autoMenuHint: '选中池后，本会话只在该池内自动切换；「跟随默认」按默认池与工作区规则解析。',
         autoLockHint: '自动模式已开启：模型由插件接管，关闭「自动」后才能手动选择模型',
         autoForcedHint:
           '这个会话由受管模型池接管：自动换模型不能关闭、模型选择器已锁；要换模型请到「模型健康」里改池设置',
@@ -71,7 +83,7 @@ window.__ModuleLoader__.load({
         poolNoMatch: '没有符合筛选条件的模型',
         poolShowMore: '再看 {rest} 个',
         poolSaved: '已保存：{name} 池 {n} 个模型',
-        poolBadName: '池名只能用小写字母、数字、点、下划线或短横线，长度 1–32',
+        poolBadName: '池名可用中文、字母、数字、点、下划线或短横线，长度 1–32',
         poolCreated: '已切到新池 {name}，下面勾选即保存',
         bridgeTitle: '侧桥',
         bridgeSubtitle:
@@ -86,6 +98,51 @@ window.__ModuleLoader__.load({
         bridgeTestOk: '通了：{model} · {ms}ms · {content}',
         bridgeTestFail: '没通：{model} · {error}',
         bridgeProviders: '候选来源',
+        fwdTitle: '本地转发（OpenAI 兼容）',
+        fwdSubtitle: '让其它本地工具用一个 base URL 调用这些模型。',
+        fwdListening: '正在监听',
+        fwdStopped: '已停止',
+        fwdStart: '开启监听',
+        fwdStop: '停止监听',
+        fwdListenAddr: '监听地址',
+        fwdPort: '端口',
+        fwdPortHint: '0 = 自动分配；首次绑定后自动固定成实际端口，重启不再漂移。',
+        fwdApply: '应用',
+        fwdSaved: '已保存',
+        fwdApp: '应用',
+        fwdApiKey: 'API Key',
+        fwdShow: '显示',
+        fwdHide: '隐藏',
+        fwdCopy: '复制',
+        fwdCopied: '已复制',
+        fwdCopyFailed: '复制失败，请手动选中',
+        fwdRegenerate: '重新生成',
+        fwdConfirm: '确认生成',
+        fwdRegenConfirm: '再点一次确认重新生成：旧 Key 会立即失效',
+        fwdRegenDone: '已生成新 Key',
+        fwdSample: '调用示例',
+        fwdCopySample: '复制示例',
+        fwdLanTitle: '局域网访问',
+        fwdLanSubtitle: '让同一网络里的其它设备也用这个转发端口。默认关闭。',
+        fwdLanEnable: '开启局域网',
+        fwdLanDisable: '关闭局域网',
+        fwdLanSaved: '局域网设置已更新',
+        fwdLanPort: '局域网端口',
+        fwdLanPortHint: '0 = 自动分配',
+        fwdLanApply: '应用',
+        fwdLanAddress: '局域网地址',
+        fwdLanOther: '其它地址：{list}',
+        fwdLanKey: '局域网 Key',
+        fwdLanWarning:
+          '开启后，能连到这台机器的任何人都可以用这个 Key 花掉本机的模型额度。请只在信任的网络里开启，必要时用防火墙限制来源。',
+        fwdPortError: '端口监听失败：{error}',
+        fwdNotListening: '未监听',
+        consumersTitle: '接入方',
+        consumersSubtitle:
+          '谁在用本插件：插件（进程内 attach）、HTTP、侧桥。调一次记一次，30 天没动静自动过期',
+        consumersSummary: '共 {total} 个接入方 · 最近 5 分钟活跃 {active} 个',
+        consumersEmpty: '还没有接入方。插件接入用 inject + attach()，外部应用在请求里带 ?client=名字 或 x-mh-client 头',
+        consumersCalls: '{n} 次',
         title: '模型健康',
         subtitle:
           '点「一键检测」拉取各厂商的模型列表、按上游填好上下文等参数并逐个验证连通性；不可用的模型会自动关闭，不会出现在输入框的模型选择器里。打开本页不会自动检测。',
@@ -133,6 +190,18 @@ window.__ModuleLoader__.load({
         autoLabel: 'Auto',
         autoOnHint: 'Auto model switching is on: when the current model is rate limited, out of quota, times out or fails, it falls over to the next healthy model and keeps the task running',
         autoOffHint: 'Click to turn on auto model switching: any model problem (rate limit, quota, timeout, call failure) falls over to a working model so the task never stalls',
+        autoMenuTitle: 'Auto switching',
+        autoMenuOn: 'On',
+        autoMenuOff: 'Off',
+        autoMenuSwitch: 'Auto switching in this session',
+        autoMenuPool: 'Model pool for this session',
+        autoMenuFollow: 'Follow default',
+        autoMenuDefault: 'default pool',
+        autoMenuCurrent: 'current',
+        autoMenuPoolMeta: '{n} models',
+        autoMenuForced: 'forced',
+        autoMenuEmpty: 'No pool yet. Create one in the “Model pools” section below, then come back.',
+        autoMenuHint: 'Once a pool is chosen, this session only switches inside it. “Follow default” resolves via the default pool and workspace rules.',
         autoLockHint: 'Auto mode is on: the model is managed for you. Turn Auto off to pick a model manually',
         autoForcedHint:
           'This session is governed by a managed model pool: auto switching stays on and the model picker is locked. Change the pool under Model Health.',
@@ -184,7 +253,7 @@ window.__ModuleLoader__.load({
         poolNoMatch: 'No model matches the filters',
         poolShowMore: 'Show {rest} more',
         poolSaved: 'Saved: {n} models in pool {name}',
-        poolBadName: 'Pool name allows lowercase letters, digits, dot, underscore or dash, 1–32 chars',
+        poolBadName: 'Pool name allows letters (any language), digits, dot, underscore or dash, 1–32 chars',
         poolCreated: 'Switched to pool {name}; ticking below saves immediately',
         bridgeTitle: 'Side bridge',
         bridgeSubtitle:
@@ -199,6 +268,51 @@ window.__ModuleLoader__.load({
         bridgeTestOk: 'OK: {model} · {ms}ms · {content}',
         bridgeTestFail: 'Failed: {model} · {error}',
         bridgeProviders: 'Candidates from',
+        fwdTitle: 'Local forwarder (OpenAI compatible)',
+        fwdSubtitle: 'Give every local tool one base URL to call these models.',
+        fwdListening: 'Listening',
+        fwdStopped: 'Stopped',
+        fwdStart: 'Start',
+        fwdStop: 'Stop',
+        fwdListenAddr: 'Listen address',
+        fwdPort: 'Port',
+        fwdPortHint: '0 = pick a free port; it is pinned to the real one after the first bind, so restarts do not move it.',
+        fwdApply: 'Apply',
+        fwdSaved: 'Saved',
+        fwdApp: 'App',
+        fwdApiKey: 'API Key',
+        fwdShow: 'Show',
+        fwdHide: 'Hide',
+        fwdCopy: 'Copy',
+        fwdCopied: 'Copied',
+        fwdCopyFailed: 'Copy failed — select it manually',
+        fwdRegenerate: 'Regenerate',
+        fwdConfirm: 'Confirm',
+        fwdRegenConfirm: 'Click again to confirm: the old key stops working immediately',
+        fwdRegenDone: 'New key generated',
+        fwdSample: 'Example',
+        fwdCopySample: 'Copy example',
+        fwdLanTitle: 'LAN access',
+        fwdLanSubtitle: 'Let other devices on this network use this port. Off by default.',
+        fwdLanEnable: 'Enable LAN',
+        fwdLanDisable: 'Disable LAN',
+        fwdLanSaved: 'LAN settings updated',
+        fwdLanPort: 'LAN port',
+        fwdLanPortHint: '0 = automatic',
+        fwdLanApply: 'Apply',
+        fwdLanAddress: 'LAN address',
+        fwdLanOther: 'Other addresses: {list}',
+        fwdLanKey: 'LAN Key',
+        fwdLanWarning:
+          'Anyone who can reach this machine can spend your model quota with this key. Only enable it on a network you trust, and restrict sources with a firewall if needed.',
+        fwdPortError: 'Could not listen: {error}',
+        fwdNotListening: 'not listening',
+        consumersTitle: 'Attached clients',
+        consumersSubtitle:
+          'Who is using this plugin: plugins (in-process attach), HTTP callers, the side bridge. Every call is recorded; idle for 30 days and it expires',
+        consumersSummary: '{total} attached · {active} active in the last 5 minutes',
+        consumersEmpty: 'Nothing attached yet. Plugins use inject + attach(); external apps send ?client=name or an x-mh-client header',
+        consumersCalls: '{n} calls',
         title: 'Model Health',
         subtitle:
           'Press “Test all” to pull each provider’s model list, fill in context and other parameters from the vendor, and verify connectivity. Models that fail are switched off and stay out of the picker. Opening this page never tests anything.',
@@ -314,6 +428,17 @@ window.__ModuleLoader__.load({
 .mh-switch[aria-checked='true'] .mh-knob { transform: translateX(14px); }
 .mh-input { height:30px; padding:0 10px; border-radius:8px; border:1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size:12px; }
+.mh-kv { display:flex; align-items:center; gap:10px; padding:7px 14px;
+  border-top:1px solid var(--dsw-alias-border-l1); }
+.mh-kv-label { flex:0 0 84px; font-size:12px; color: var(--dsw-alias-label-secondary); }
+.mh-kv-value { flex:1; min-width:0; display:flex; align-items:center; gap:6px; justify-content:flex-start; }
+.mh-kv-value .mh-mono { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.mh-mono { font-family: var(--dsh-font-family-code, ui-monospace, monospace); font-size:12px;
+  color: var(--dsw-alias-label-primary); }
+.mh-chip { font-size:11px; padding:2px 9px; border-radius:999px; white-space:nowrap;
+  border:1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-tertiary); }
+.mh-chip-ok { color: var(--dsw-alias-state-success-primary); border-color: var(--dsw-alias-state-success-primary); }
+pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize:none; }
 .mh-code { width:100%; box-sizing:border-box; padding:10px; border-radius:9px; border:1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary);
   font-family: var(--dsh-font-family-code, ui-monospace, monospace); font-size:11px; line-height:1.5; resize:vertical; }
@@ -372,6 +497,26 @@ window.__ModuleLoader__.load({
 @media (prefers-reduced-motion: reduce) {
   .mh-auto-model[aria-pressed='true'] .mh-auto-dot { animation:none; }
 }
+/* 自动按钮菜单：会话级模型池选择。挂在按钮上方，样式只用主题变量，跟随明暗主题。 */
+.mh-auto-wrap { position:relative; display:inline-flex; flex:0 0 auto; min-width:0; }
+.mh-auto-menu { position:absolute; bottom:calc(100% + 8px); left:0; z-index:60; width:272px;
+  max-height:min(60vh, 340px); overflow:auto; padding:6px; box-sizing:border-box;
+  border-radius:12px; border:1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+  box-shadow: 0 12px 30px rgba(0,0,0,.18); }
+.mh-auto-menu-head { display:flex; align-items:center; justify-content:space-between; gap:8px;
+  padding:6px 8px; font-size:12px; color: var(--dsw-alias-label-secondary); }
+.mh-auto-menu-label { padding:8px 8px 4px; font-size:11px; color: var(--dsw-alias-label-tertiary); }
+.mh-auto-item { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%;
+  padding:7px 8px; box-sizing:border-box; border:0; border-radius:8px; background:transparent;
+  color:inherit; font-family:inherit; font-size:12px; text-align:left; cursor:pointer; }
+.mh-auto-item:hover:not(:disabled) { background: var(--dsw-alias-fill-l2); }
+.mh-auto-item[data-active='1'] { color: var(--dsw-static-deepseek-500, #4d6bfe); font-weight:600; }
+.mh-auto-item:disabled { opacity:.55; cursor:default; }
+.mh-auto-item-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.mh-auto-item-meta { flex:none; font-size:11px; color: var(--dsw-alias-label-tertiary); }
+.mh-auto-item[data-active='1'] .mh-auto-item-meta { color: inherit; }
+.mh-auto-empty { padding:6px 8px; font-size:11px; line-height:1.6; color: var(--dsw-alias-label-tertiary); }
 /* 会话内「模型已自动切换」提示：只在真的切换过之后出现，12 秒后自动收起。
    放在输入框上方的 dock 区，不占输入框工具条的横向空间，因此不会遮挡任何按钮。 */
 .mh-switchbar { display:flex; align-items:center; gap:6px; max-width:100%; min-width:0; overflow:hidden; }
@@ -607,6 +752,7 @@ window.__ModuleLoader__.load({
         // 顺序按用户要求：紧接标题/一键检测，先看外部应用池，再看厂商清单。
         h(ModelPools, { key: 'model-pools', t }),
         h(BridgePanel, { key: 'bridge', t }),
+        h(Consumers, { key: 'consumers', t }),
         h(
           'div',
           { className: 'mh-card', key: 'add-note' },
@@ -811,7 +957,7 @@ window.__ModuleLoader__.load({
 
       const createPool = () => {
         const name = newName.trim().toLowerCase()
-        if (!/^[a-z0-9][a-z0-9._-]{0,31}$/.test(name)) {
+        if (!/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,31}$/u.test(name)) {
           setError(t('poolBadName'))
           return
         }
@@ -1065,39 +1211,53 @@ window.__ModuleLoader__.load({
       )
     }
 
-    // [@ 2026-11-09T13:52:00+08:00 | 侧桥面板,候选来源,实测按钮 | 项目 | client.js#L678-L782]
-    // 「侧桥」区：模型健康的候选池同时对外提供一个 OpenAI 兼容接口（/bridge/v1）。
-    // 之前它只在后台跑、页面上看不见，用户会以为「没接上」。这里只读展示候选数、
-    // 本次运行的真实调用计数，外加一个真发请求的测试按钮——不另立「能不能用」的判据，
-    // 候选数直接来自 /bridge/stats（后端就是 petCandidates()）。
+    // [@ 2026-12-08T06:10:00+08:00 | 侧桥改为独立端口本地转发,Key/局域网 | 项目 | client.js#L1081 | 关联:lib/forwarder.js,index.js#bridge/config]
+    // 「本地转发（OpenAI 兼容）」：不再是「后台有个桥」，而是一个可配置的独立监听端口——
+    // 监听地址/端口、Base URL、API Key（显示/复制/重新生成）、调用示例、局域网中继（独立端口与 Key）。
+    // 布局对齐用户指定的参考面板；端口 0 表示自动分配，真实端口由后端回报。
     function BridgePanel(props) {
       const t = props.t ?? ((key) => key)
       const [data, setData] = useState(null)
+      const [stats, setStats] = useState(null)
       const [busy, setBusy] = useState(false)
-      const [result, setResult] = useState(null)
       const [error, setError] = useState('')
+      const [notice, setNotice] = useState('')
+      const [portText, setPortText] = useState('')
+      const [lanPortText, setLanPortText] = useState('')
+      const [showKey, setShowKey] = useState(false)
+      const [showLanKey, setShowLanKey] = useState(false)
+      const [confirm, setConfirm] = useState('')
 
       const load = useCallback(async () => {
         try {
-          setData(await request('/bridge/stats'))
+          const config = await request('/bridge/config')
+          setData(config)
+          setPortText((prev) => (prev === '' ? String(config.port ?? 0) : prev))
+          setLanPortText((prev) => (prev === '' ? String(config.lan?.port ?? 0) : prev))
           setError('')
         } catch (failure) {
           setError(String(failure.message ?? failure))
+        }
+        try {
+          setStats(await request('/bridge/stats'))
+        } catch {
+          // 统计是锦上添花，读不到不影响配置
         }
       }, [])
 
       useEffect(() => {
         load()
-        const timer = setInterval(load, 30000)
+        const timer = setInterval(load, 20000)
         return () => clearInterval(timer)
       }, [load])
 
-      const test = async () => {
+      const save = async (patch, message) => {
         setBusy(true)
-        setResult(null)
         try {
-          setResult(await request('/bridge/test', { method: 'POST', body: '{}' }))
-          await load()
+          const next = await request('/bridge/config', { method: 'POST', body: JSON.stringify(patch) })
+          setData(next)
+          setError('')
+          setNotice(message ?? '')
         } catch (failure) {
           setError(String(failure.message ?? failure))
         } finally {
@@ -1105,7 +1265,67 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const providers = data?.providers ?? []
+      const copy = async (text) => {
+        const value = String(text ?? '')
+        try {
+          await navigator.clipboard.writeText(value)
+          setNotice(t('fwdCopied'))
+          return
+        } catch {}
+        try {
+          const area = document.createElement('textarea')
+          area.value = value
+          document.body.appendChild(area)
+          area.select()
+          document.execCommand('copy')
+          document.body.removeChild(area)
+          setNotice(t('fwdCopied'))
+        } catch {
+          setNotice(t('fwdCopyFailed'))
+        }
+      }
+
+      const regenerate = (which) => {
+        if (confirm !== which) {
+          setConfirm(which)
+          setNotice(t('fwdRegenConfirm'))
+          setTimeout(() => setConfirm(''), 4000)
+          return
+        }
+        setConfirm('')
+        save({ regenerate: which }, t('fwdRegenDone'))
+      }
+
+      const baseUrl = data?.baseUrl || t('fwdNotListening')
+      const lan = data?.lan ?? {}
+      const key = showKey ? data?.key ?? '' : data?.keyMasked ?? ''
+      const lanKey = showLanKey ? lan.key ?? '' : lan.keyMasked ?? ''
+      const sample = [
+        `curl ${data?.baseUrl || 'http://127.0.0.1:<端口>/v1'}/chat/completions \\`,
+        '  -H "authorization: Bearer <API KEY>" \\',
+        '  -H "content-type: application/json" \\',
+        `  -d '{"model":"${(stats?.lastModel ?? 'auto').split('/').pop() || 'auto'}","messages":[{"role":"user","content":"hi"}]}'`,
+      ].join('\n')
+
+      const kv = (label, value, actions) =>
+        h(
+          'div',
+          { className: 'mh-kv' },
+          h('div', { className: 'mh-kv-label' }, label),
+          h(
+            'div',
+            { className: 'mh-kv-value' },
+            h('span', { className: 'mh-mono', title: value }, value),
+            actions,
+          ),
+        )
+      const action = (label, onClick, options = {}) =>
+        h(
+          'button',
+          { className: 'mh-btn mh-btn-sm', onClick, disabled: busy || options.disabled === true },
+          label,
+        )
+
       return h(
         'div',
         { className: 'mh-card', key: 'bridge' },
@@ -1115,44 +1335,250 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { style: { minWidth: 0 } },
-            h('div', { className: 'mh-provider' }, t('bridgeTitle')),
-            h('div', { className: 'mh-pmeta' }, t('bridgeSubtitle')),
+            h('div', { className: 'mh-provider' }, t('fwdTitle')),
+            h('div', { className: 'mh-pmeta' }, t('fwdSubtitle')),
           ),
-          h('button', { className: 'mh-btn mh-btn-sm', disabled: busy, onClick: test }, busy ? t('bridgeTesting') : t('bridgeTest')),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+            h(
+              'span',
+              { className: 'mh-chip' + (data?.listening ? ' mh-chip-ok' : '') },
+              data?.listening ? t('fwdListening') : t('fwdStopped'),
+            ),
+            data
+              ? action(data.enabled ? t('fwdStop') : t('fwdStart'), () => save({ enabled: !data.enabled }, ''))
+              : null,
+          ),
         ),
         error ? h('div', { className: 'mh-pmeta mh-error', style: { padding: '0 14px 10px' } }, error) : null,
+        notice ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 10px' } }, notice) : null,
+        data?.errors?.local
+          ? h('div', { className: 'mh-pmeta mh-error', style: { padding: '0 14px 10px' } }, t('fwdPortError', { error: data.errors.local }))
+          : null,
         data
           ? h(
               'div',
+              null,
+              kv(t('fwdListenAddr'), '127.0.0.1', null),
+              h(
+                'div',
+                { className: 'mh-kv' },
+                h('div', { className: 'mh-kv-label' }, t('fwdPort')),
+                h(
+                  'div',
+                  { className: 'mh-kv-value' },
+                  h('input', {
+                    className: 'mh-input mh-mono',
+                    style: { width: 88, textAlign: 'right' },
+                    value: portText,
+                    inputMode: 'numeric',
+                    onChange: (event) => setPortText(String(event.target.value).replace(/[^0-9]/g, '').slice(0, 5)),
+                  }),
+                  action(t('fwdApply'), () => save({ port: Number(portText) || 0 }, t('fwdSaved')), {
+                    disabled: String(data.port) === String(Number(portText) || 0),
+                  }),
+                ),
+              ),
+              h('div', { className: 'mh-pmeta', style: { padding: '0 14px 4px' } }, t('fwdPortHint')),
+              kv(t('fwdApp'), baseUrl, action(t('fwdCopy'), () => copy(baseUrl), { disabled: !data.listening })),
+              kv(
+                t('fwdApiKey'),
+                key || '—',
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: 6 } },
+                  action(showKey ? t('fwdHide') : t('fwdShow'), () => setShowKey(!showKey)),
+                  action(t('fwdCopy'), () => copy(data.key), { disabled: !data.key }),
+                  action(confirm === 'local' ? t('fwdConfirm') : t('fwdRegenerate'), () => regenerate('local')),
+                ),
+              ),
+              h(
+                'div',
+                { style: { padding: '4px 14px 12px' } },
+                h('div', { className: 'mh-kv-label' }, t('fwdSample')),
+                h('pre', { className: 'mh-code' }, sample),
+                h(
+                  'div',
+                  { style: { marginTop: 6 } },
+                  action(t('fwdCopySample'), () => copy(sample)),
+                ),
+              ),
+            )
+          : null,
+        data
+          ? h(
+              'div',
+              { style: { borderTop: '1px solid var(--dsw-alias-border-l1)', padding: '10px 14px 12px' } },
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 } },
+                h(
+                  'div',
+                  { style: { minWidth: 0 } },
+                  h('div', { className: 'mh-provider', style: { fontSize: 13 } }, t('fwdLanTitle')),
+                  h('div', { className: 'mh-pmeta' }, t('fwdLanSubtitle')),
+                ),
+                data
+                  ? action(lan.enabled ? t('fwdLanDisable') : t('fwdLanEnable'), () =>
+                      save({ lanEnabled: !lan.enabled }, t('fwdLanSaved')), {})
+                  : null,
+              ),
+              h(
+                'div',
+                { className: 'mh-kv' },
+                h('div', { className: 'mh-kv-label' }, t('fwdLanPort')),
+                h(
+                  'div',
+                  { className: 'mh-kv-value' },
+                  h('input', {
+                    className: 'mh-input mh-mono',
+                    style: { width: 88, textAlign: 'right' },
+                    value: lanPortText,
+                    inputMode: 'numeric',
+                    onChange: (event) => setLanPortText(String(event.target.value).replace(/[^0-9]/g, '').slice(0, 5)),
+                  }),
+                  action(t('fwdApplyLan'), () => save({ lanPort: Number(lanPortText) || 0 }, t('fwdSaved')), {
+                    disabled: String(lan.port) === String(Number(lanPortText) || 0),
+                  }),
+                ),
+              ),
+              h('div', { className: 'mh-pmeta', style: { padding: '0 14px 4px' } }, t('fwdLanPortHint')),
+              lan.listening
+                ? kv(t('fwdLanAddress'), lan.baseUrl, action(t('fwdCopy'), () => copy(lan.baseUrl)))
+                : null,
+              lan.listening && (lan.addresses ?? []).length > 1
+                ? h(
+                    'div',
+                    { className: 'mh-pmeta', style: { padding: '0 14px 4px' } },
+                    t('fwdLanOther', { list: lan.addresses.slice(1).join('  ') }),
+                  )
+                : null,
+              data?.errors?.lan
+                ? h('div', { className: 'mh-pmeta mh-error', style: { padding: '0 14px 4px' } }, t('fwdPortError', { error: data.errors.lan }))
+                : null,
+              kv(
+                t('fwdLanKey'),
+                lanKey || '—',
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: 6 } },
+                  action(showLanKey ? t('fwdHide') : t('fwdShow'), () => setShowLanKey(!showLanKey)),
+                  action(t('fwdCopy'), () => copy(lan.key), { disabled: !lan.key }),
+                  action(confirm === 'lan' ? t('fwdConfirm') : t('fwdRegenerate'), () => regenerate('lan')),
+                ),
+              ),
+              h('div', { className: 'mh-pmeta mh-warn', style: { padding: '2px 14px 0', lineHeight: 1.7 } }, t('fwdLanWarning')),
+            )
+          : null,
+        stats
+          ? h(
+              'div',
               { style: { padding: '0 14px 12px' } },
-              h('div', { className: 'mh-pmeta' }, t('bridgeHealthy', { n: data.healthy ?? 0, p: providers.length })),
-              h('div', { className: 'mh-pmeta' }, t('bridgeCalls', { calls: data.calls ?? 0, ok: data.ok ?? 0, fail: data.failed ?? 0 })),
-              (data.toolRequests ?? 0) > 0 ? h('div', { className: 'mh-pmeta' }, t('bridgeTools', { req: data.toolRequests, n: data.toolCalls ?? 0 })) : null,
               h(
                 'div',
                 { className: 'mh-pmeta' },
-                data.lastModel
-                  ? t('bridgeLast', { model: data.lastModel, time: formatTime(data.lastAt) }) + (data.lastLatencyMs ? ` · ${data.lastLatencyMs}ms` : '')
-                  : t('bridgeLastNone'),
+                t('bridgeHealthy', { n: stats.healthy ?? 0, p: (stats.providers ?? []).length }) +
+                  ' · ' +
+                  t('bridgeCalls', { calls: stats.calls ?? 0, ok: stats.ok ?? 0, fail: stats.failed ?? 0 }) +
+                  (stats.lastModel
+                    ? ' · ' + t('bridgeLast', { model: stats.lastModel, time: formatTime(stats.lastAt) })
+                    : ''),
               ),
-              providers.length
-                ? h(
-                    'div',
-                    { className: 'mh-pmeta', style: { marginTop: 6, lineHeight: 1.7 } },
-                    t('bridgeProviders') + '：' + providers.slice(0, 7).map((p) => `${p.name} ${p.count}`).join(' · '),
-                  )
-                : null,
             )
           : null,
-        result
+      )
+    }
+
+    // [@ 2026-12-08T04:30:00+08:00 | 接入方可见,插件/应用/侧桥登记 | 项目 | client.js#L1159 | 关联:index.js#/v1/consumers,lib/consumers.js]
+    // 「接入方」区：谁在调本插件。没有这块之前，插件 inject 了服务、外部应用接了侧桥，
+    // 面板上一点痕迹都没有，只能去读源码或翻日志。现在每个接入方一行，含通道、次数、最近一次。
+    function Consumers(props) {
+      const t = props.t ?? ((key) => key)
+      const [data, setData] = useState(null)
+      const [error, setError] = useState('')
+
+      const load = useCallback(async () => {
+        try {
+          setData(await request('/v1/consumers'))
+          setError('')
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        }
+      }, [])
+
+      useEffect(() => {
+        load()
+        const timer = setInterval(load, 15000)
+        return () => clearInterval(timer)
+      }, [load])
+
+      const rows = Array.isArray(data?.consumers) ? data.consumers : []
+      const summary = data?.summary ?? null
+      const shown = rows.slice(0, 30)
+      return h(
+        'div',
+        { className: 'mh-card', key: 'consumers' },
+        h(
+          'div',
+          { className: 'mh-card-head' },
+          h(
+            'div',
+            { style: { minWidth: 0 } },
+            h('div', { className: 'mh-provider' }, t('consumersTitle')),
+            h('div', { className: 'mh-pmeta' }, t('consumersSubtitle')),
+          ),
+          h('button', { className: 'mh-btn mh-btn-sm', onClick: load }, t('refresh')),
+        ),
+        error ? h('div', { className: 'mh-pmeta mh-error', style: { padding: '0 14px 10px' } }, error) : null,
+        summary
           ? h(
               'div',
-              { className: `mh-pmeta${result.ok ? '' : ' mh-error'}`, style: { padding: '0 14px 12px' } },
-              result.ok
-                ? t('bridgeTestOk', { model: result.model, ms: result.latencyMs ?? 0, content: result.content || '（空）' })
-                : t('bridgeTestFail', { model: result.model || '-', error: result.error || '-' }),
+              { className: 'mh-pmeta', style: { padding: '0 14px 10px' } },
+              t('consumersSummary', { total: summary.total ?? 0, active: summary.active ?? 0 }),
             )
           : null,
+        rows.length === 0
+          ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 12px' } }, t('consumersEmpty'))
+          : h(
+              'div',
+              { style: { padding: '0 14px 12px' } },
+              shown.map((row) =>
+                h(
+                  'div',
+                  {
+                    key: row.id,
+                    style: {
+                      display: 'flex',
+                      gap: 10,
+                      alignItems: 'flex-start',
+                      justifyContent: 'space-between',
+                      padding: '6px 0',
+                      borderTop: '1px solid var(--dsw-alias-border-l1)',
+                    },
+                  },
+                  h(
+                    'div',
+                    { style: { minWidth: 0 } },
+                    h('div', { className: 'mh-pmeta', style: { color: 'var(--dsw-alias-text-1)' } }, row.id),
+                    h(
+                      'div',
+                      { className: 'mh-pmeta' },
+                      [row.kind, row.channel, row.pool ? `pool ${row.pool}` : '', row.lastAction]
+                        .filter(Boolean)
+                        .join(' · '),
+                    ),
+                    row.label ? h('div', { className: 'mh-pmeta' }, row.label) : null,
+                  ),
+                  h(
+                    'div',
+                    { style: { textAlign: 'right', whiteSpace: 'nowrap' } },
+                    h('div', { className: 'mh-pmeta' }, t('consumersCalls', { n: row.calls ?? 0 })),
+                    h('div', { className: 'mh-pmeta' }, row.lastSeenAt ? formatTime(row.lastSeenAt) : ''),
+                  ),
+                ),
+              ),
+            ),
       )
     }
 
@@ -1185,6 +1611,14 @@ window.__ModuleLoader__.load({
       // 外部应用工作区的会话：Auto 由插件强制接管，按钮不可关、官方选择器常锁
       const [petSession, setPetSession] = useState(false)
       const [busy, setBusy] = useState(false)
+      // [@ 2026-12-08T07:20:00+08:00 | 自动菜单可选池,会话级绑池 | 项目 | client.js#L1558 | 关联:index.js#switch-status.bound]
+      // 用户要的是：在某个会话的输入框「自动」里直接挑一个模型池，让这个会话（或这个插件）
+      // 只在自己的池子里自动切换。池是全局的，绑定是会话级的；菜单只是把 POST /v1/bind 暴露出来。
+      const [menuOpen, setMenuOpen] = useState(false)
+      const [pools, setPools] = useState([])
+      const [bound, setBound] = useState(null)
+      const [resolvedPool, setResolvedPool] = useState(null)
+      const [menuBusy, setMenuBusy] = useState(false)
       // 输入框工具条太窄时折叠成状态点：宽度自适应，绝不挤压宿主自己的控件。
       const [compact, setCompact] = useState(false)
       const seatRef = useRef(null)
@@ -1251,6 +1685,14 @@ window.__ModuleLoader__.load({
               } catch {}
             })
             .catch(() => {})
+          // 这个会话手选了哪个池（bound）与最终解析到哪个池（pool）——菜单里要显示当前状态。
+          request('/switch-status?sessionId=' + q)
+            .then((payload) => {
+              if (!alive) return
+              setBound(payload?.bound ?? null)
+              setResolvedPool(payload?.pool ?? null)
+            })
+            .catch(() => {})
         }
         read()
         // [@ 2026-10-29T00:52:00+08:00 | Auto状态轮询,外部应用会话强制开启UI不同步 | 修复 | client.js#L690-L715]
@@ -1293,6 +1735,65 @@ window.__ModuleLoader__.load({
           setBusy(false)
         }
       }, [sessionId, enabled, busy])
+
+      // 打开菜单时才拉池列表：不打开就不请求，也不影响输入框性能。
+      const openMenu = useCallback(async () => {
+        if (busy) return
+        const next = !menuOpen
+        setMenuOpen(next)
+        if (!next) return
+        try {
+          const payload = await request('/v1/pools')
+          setPools(Array.isArray(payload?.pools) ? payload.pools : [])
+        } catch {}
+        try {
+          const payload = await request('/switch-status?sessionId=' + encodeURIComponent(String(sessionId)))
+          setBound(payload?.bound ?? null)
+          setResolvedPool(payload?.pool ?? null)
+        } catch {}
+      }, [busy, menuOpen, sessionId])
+
+      const applyPool = useCallback(
+        async (name) => {
+          if (!sessionId) return
+          setMenuBusy(true)
+          try {
+            await request('/v1/bind', {
+              method: 'POST',
+              body: JSON.stringify({ sessionId: String(sessionId), pool: name || null }),
+            })
+            // 选了池就顺手把自动打开：池的意义是「在这些模型里自动换」，
+            // 绑了池却不开自动，用户会以为没生效。
+            if (name) {
+              const auto = await request('/auto-mode', {
+                method: 'POST',
+                body: JSON.stringify({ sessionId: String(sessionId), enabled: true }),
+              })
+              setEnabled(auto?.enabled === true)
+            }
+            setBound(name || null)
+            setResolvedPool(name || null)
+            setMenuOpen(false)
+          } catch {
+            // 失败时保持菜单打开，用户可以直接重试
+          } finally {
+            setMenuBusy(false)
+          }
+        },
+        [sessionId],
+      )
+
+      useEffect(() => {
+        if (!menuOpen) return undefined
+        const onDown = (event) => {
+          try {
+            if (event.target?.closest?.('.mh-auto-wrap')) return
+          } catch {}
+          setMenuOpen(false)
+        }
+        document.addEventListener('mousedown', onDown, true)
+        return () => document.removeEventListener('mousedown', onDown, true)
+      }, [menuOpen])
 
       // [@ 2026-10-24T01:50:00+08:00 | Auto开启锁定模型选择器,关闭才可手选 | 项目 | client.js#L520-L580]
       // 用户明确要求：Auto 开着时不允许手动选模型，只有关掉 Auto 才能选。
@@ -1392,24 +1893,95 @@ window.__ModuleLoader__.load({
       }, [enabled, petSession])
 
       if (!sessionId) return null
+      const poolLabel = (pool) => pool?.label || pool?.name || ''
       return h(
-        'button',
-        {
-          type: 'button',
-          ref: seatRef,
-          className: compact ? 'mh-auto-model mh-auto-compact' : 'mh-auto-model',
+        'span',
+        { className: 'mh-auto-wrap' },
+        h(
+          'button',
+          {
+            type: 'button',
+            ref: seatRef,
+            className: compact ? 'mh-auto-model mh-auto-compact' : 'mh-auto-model',
             'aria-pressed': enabled || petSession ? 'true' : 'false',
+            'aria-haspopup': 'menu',
+            'aria-expanded': menuOpen ? 'true' : 'false',
             'aria-label': petSession
               ? t('autoForcedHint')
               : enabled
                 ? t('autoOnHint')
                 : t('autoOffHint'),
             title: petSession ? t('autoForcedHint') : enabled ? t('autoOnHint') : t('autoOffHint'),
-            disabled: busy || petSession,
-            onClick: toggle,
-        },
-        h('span', { className: 'mh-auto-dot' }),
-        h('span', { className: 'mh-auto-label' }, t('autoLabel')),
+            disabled: busy,
+            onClick: openMenu,
+          },
+          h('span', { className: 'mh-auto-dot' }),
+          h('span', { className: 'mh-auto-label' }, t('autoLabel')),
+        ),
+        menuOpen
+          ? h(
+              'div',
+              { className: 'mh-auto-menu', role: 'menu' },
+              h(
+                'div',
+                { className: 'mh-auto-menu-head' },
+                h('span', null, t('autoMenuTitle')),
+                h('span', null, enabled ? t('autoMenuOn') : t('autoMenuOff')),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'mh-auto-item',
+                  role: 'menuitemcheckbox',
+                  'aria-checked': enabled ? 'true' : 'false',
+                  disabled: petSession || menuBusy,
+                  onClick: toggle,
+                },
+                h('span', { className: 'mh-auto-item-name' }, t('autoMenuSwitch')),
+                h('span', { className: 'mh-auto-item-meta' }, enabled ? t('autoMenuOn') : t('autoMenuOff')),
+              ),
+              h('div', { className: 'mh-auto-menu-label' }, t('autoMenuPool')),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'mh-auto-item',
+                  'data-active': bound ? '0' : '1',
+                  disabled: menuBusy,
+                  onClick: () => applyPool(null),
+                },
+                h('span', { className: 'mh-auto-item-name' }, t('autoMenuFollow')),
+                h('span', { className: 'mh-auto-item-meta' }, bound ? resolvedPool || '' : resolvedPool || t('autoMenuDefault')),
+              ),
+              (pools ?? [])
+                .filter((pool) => pool && pool.name && pool.name !== 'session')
+                .map((pool) =>
+                  h(
+                    'button',
+                    {
+                      key: pool.name,
+                      type: 'button',
+                      className: 'mh-auto-item',
+                      'data-active': bound === pool.name ? '1' : '0',
+                      disabled: menuBusy,
+                      onClick: () => applyPool(pool.name),
+                    },
+                    h('span', { className: 'mh-auto-item-name' }, poolLabel(pool)),
+                    h(
+                      'span',
+                      { className: 'mh-auto-item-meta' },
+                      t('autoMenuPoolMeta', { n: pool.count ?? 0 }) +
+                        (pool.autoMode ? ' · ' + t('autoMenuForced') : ''),
+                    ),
+                  ),
+                ),
+              (pools ?? []).length === 0
+                ? h('div', { className: 'mh-auto-empty' }, t('autoMenuEmpty'))
+                : null,
+              h('div', { className: 'mh-auto-empty' }, t('autoMenuHint')),
+            )
+          : null,
       )
     }
 

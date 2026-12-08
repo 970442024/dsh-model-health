@@ -3,6 +3,9 @@
 本文件是给**其它插件、子代理、以及本地外部进程**的接入说明。不需要读源码：
 启动后 `GET /api/model-health/v1/manifest` 就会返回下面这份协议的自描述版本。
 
+> 想知道「怎么接、接完在哪看、接完是不是自动切换」——先看 [`INTEGRATION.md`](INTEGRATION.md)，
+> 那份是操作手册；本文件是字段字典。
+
 - 协议名：`dsh.model-health/1`（`contractVersion: 1`）
 - 三种通道，语义完全相同：
   1. **进程内**（推荐给 DSH 插件）：`inject: ['modelHealth']` → `ctx.modelHealth`
@@ -63,6 +66,7 @@ export function apply(ctx) {
 | `health({ provider, model })` | 单个模型状态 |
 | `pools()` / `setPool(input)` | 读池 / 改池 |
 | `bindSession({ sessionId, pool })` | 会话绑定到池（`pool: null` 解除） |
+| `attach({ id, kind?, label? })` / `consumers()` | 登记接入方 / 读接入方列表 |
 | `cooldowns()` / `bridge()` | 冷却表 / 侧桥状态 |
 | `on(event, listener)` | 返回取消订阅函数 |
 
@@ -85,7 +89,7 @@ export function apply(ctx) {
 {
   "ok": true,
   "protocol": "dsh.model-health/1",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "service": { "name": "modelHealth", "provided": true, "live": true, "sameInstance": true, "error": null },
   "progress": { "active": false, "total": 0, "done": 0, "phase": "idle" },
   "running": false,
@@ -229,24 +233,65 @@ cordis 的 `get` 会按 strict 语义返回 `undefined`，那一刻做判断会�
 `cooldowns`：当前处于冷却的路线与到期时间。
 `bridge`：`{ enabled, pool }`，即 OpenAI 兼容侧桥的开关与候选池。
 
+### 3.11 `GET /consumers` / `POST /consumers`
+
+谁在接入本插件。`GET` 返回 `{ ok, consumers: Row[], summary: { total, active, lastAt } }`：
+
+```jsonc
+{
+  "id": "honcho",          // 接入方自报的名字
+  "kind": "app",           // plugin | agent | app | service | unknown
+  "channel": "bridge",     // in-process | http | bridge
+  "label": "Honcho 记忆服务",
+  "pool": "pet",
+  "calls": 128,
+  "firstSeenAt": 1796670000000,
+  "lastSeenAt": 1796673600000,
+  "lastAction": "bridge/chat"
+}
+```
+
+- `POST { id, kind?, label?, pool? }` 等价于进程内的 `attach()`，用于插件/应用启动时登记身份。
+- 未自报身份的请求聚合为 `anonymous-http`（`label` 放 UA），不会伪造名字。
+- 30 天无活动自动过期，表上限 200 条；落盘 30 秒合并一次，读接口读内存，所以立即可见。
+- 接入方式与「接入后是不是自动切换」见 [`INTEGRATION.md`](INTEGRATION.md)。
+
 ---
 
-## 4. OpenAI 兼容侧桥
+## 4. 本地转发（OpenAI 兼容）与挂载侧桥
 
-把任何 OpenAI SDK 的 `baseURL` 指过来，**它自己就继承了自动切换**：
+### 4.1 独立端口的本地转发（推荐）
+
+插件自己起一个监听（`127.0.0.1`，默认端口 0 = 自动分配并**钉住**实际端口），任何本地工具
+把 `baseURL` 指过来即可，不需要知道 DSH 的端口和鉴权 cookie：
 
 ```js
 const client = new OpenAI({
-  baseURL: 'http://127.0.0.1:19387/api/model-health/bridge/v1',
-  apiKey: 'local-only',
+  baseURL: 'http://127.0.0.1:18901/v1',   // 面板「本地转发」里复制，端口以实际为准
+  apiKey: 'sk-mh-…',                     // 面板里的 API Key
 })
 const res = await client.chat.completions.create({ model: 'auto', messages: [...] })
 ```
 
+- `GET /v1/models`、`POST /v1/chat/completions`，`Authorization: Bearer <key>` 或 `x-api-key` 均可。
+- `model: "auto"` 走轮转挑选；给具体 `provider/model` 则先试它，失败仍会自动换。
+- `GET /health` 不需要 Key（只回 `{ok, lane, served}`，不泄露任何配置），方便探活。
+- 局域网中继默认关闭；开启后绑 `0.0.0.0`、使用**独立**的 LAN Key，面板会列出本机所有 IPv4 地址。
+- 配置接口：`GET/POST /api/model-health/bridge/config`
+  （`enabled`、`port`、`lanEnabled`、`lanPort`、`regenerate: "local"|"lan"`）。
+  返回 `baseUrl`、`keyMasked`、`listening`、`boundPort`、`errors` 等；Key 明文只经面板的「显示/复制」取用。
+
+### 4.2 挂载在宿主端口下的侧桥
+
+不想多开端口时，同一套逻辑也挂在宿主 web server 上：
+
+```js
+baseURL: 'http://127.0.0.1:19387/api/model-health/bridge/v1'
+```
+
 - `GET /bridge/v1/models`：返回**健康且可用**的模型清单（受 `bridge.pool` 收窄）。
-- `POST /bridge/v1/chat/completions`：`model: "auto"` 走自动挑选；给出具体名则只在该模型上工作，
-  失败时仍会自动换。
-- 侧桥**不做 tool-calling** 的方言转换：它只是把请求转发到一个可用的模型上。
+- `POST /bridge/v1/chat/completions`：语义与 4.1 完全一致（同一段 `bridgeAnswer`，不会两套行为）。
+- 侧桥**不做 tool-calling 的方言转换**：它只是把请求转发到一个可用的模型上。
 - 想让侧桥只借某几个模型？`POST /api/model-health/v1/pools` 建池，然后配置
   `bridge.pool: "<name>"`。`/models` 与 `/bridge/stats` 会同步收窄，避免「列表里有、真调不通」。
 

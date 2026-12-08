@@ -24,6 +24,23 @@ test('pool names are validated, reserved names included', () => {
   assert.deepEqual(RESERVED_POOLS, [PET_POOL, SESSION_POOL])
 })
 
+test('pool names accept any language, because the name is user-facing', () => {
+  // 用户明确要求：池名要能用中文，而不是只允许 ASCII。
+  assert.equal(isPoolName('桌宠池'), true)
+  assert.equal(isPoolName('写作'), true)
+  assert.equal(isPoolName('日本語の池'), true)
+  assert.equal(isPoolName('한국어'), true)
+  assert.equal(isPoolName('中文-混合_1.2'), true)
+  // 32 个汉字是 32 个码点，不是 96 个字节 —— 长度按字符算，不按 UTF-16 单元算。
+  assert.equal(isPoolName('池'.repeat(32)), true)
+  assert.equal(isPoolName('池'.repeat(33)), false)
+  // 仍然拒绝会造成歧义的东西：首字符是符号、空格、emoji、控制字符。
+  assert.equal(isPoolName('.hidden'), false)
+  assert.equal(isPoolName('池 名'), false)
+  assert.equal(isPoolName('池🐾'), false)
+  assert.equal(isPoolName('池\n名'), false)
+})
+
 test('splitPoolKey rejects malformed keys instead of guessing', () => {
   assert.deepEqual(splitPoolKey('p/m'), { providerId: 'p', modelId: 'm', key: 'p/m' })
   assert.equal(splitPoolKey('p/'), undefined)

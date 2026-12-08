@@ -138,6 +138,45 @@ test('inherited Auto records are pruned so state.json cannot grow forever', () =
   assert.ok(text.includes('hydrate({ persist: false })'), 'status must hydrate without writing to disk')
 })
 
+test('attached clients are visible instead of being a guess', () => {
+  const index = code('index.js')
+  // 接入方登记必须在三处都落下：进程内 attach、HTTP 自报、侧桥。
+  assert.ok(index.includes("action === 'consumers'"), '/v1/consumers must exist')
+  assert.ok(index.includes('touchHttp(req, url'), 'HTTP requests must be recorded')
+  assert.ok(index.includes("'bridge', 'bridge/chat'"), 'bridge traffic must be recorded')
+  assert.ok(index.includes('attach: (input = {})'), 'in-process attach must exist')
+
+  const client = code('client.js')
+  assert.ok(client.includes("request('/v1/consumers')"), 'the panel must show the consumer list')
+
+  const docs = read('docs/INTEGRATION.md')
+  for (const needle of ['attach(', 'consumers', 'routeAllErrors', 'bindSession']) {
+    assert.ok(docs.includes(needle), `INTEGRATION.md must explain ${needle}`)
+  }
+})
+
+test('the Auto button can bind a model pool to the current session', () => {
+  const client = code('client.js')
+  // 用户的原始诉求：在某个会话的输入框「自动」里挑一个池，让这个会话只在自己池内切换。
+  assert.ok(client.includes("request('/v1/bind'"), 'the Auto menu must be able to bind a pool')
+  assert.ok(client.includes('autoMenuPool'), 'the menu must have a pool section')
+  assert.ok(client.includes('mh-auto-menu'), 'the menu needs styles')
+  const index = code('index.js')
+  assert.ok(
+    index.includes('bound: (sessionId && state.bindings?.[sessionId]) || null'),
+    'switch-status must expose the explicit binding so the menu can show the truth',
+  )
+})
+
+test('the bridge is a standalone forwarder with its own key', () => {
+  const index = code('index.js')
+  assert.ok(index.includes('createForwarder'), 'the host must start the forwarder')
+  assert.ok(index.includes('`${API_BASE}/bridge/config`'), 'the panel needs a config endpoint')
+  const forwarder = code('lib/forwarder.js')
+  assert.ok(forwarder.includes('timingSafeEqual'), 'key comparison must be constant time')
+  assert.ok(forwarder.includes('onBound'), 'the bound port must be reported so it can be pinned')
+})
+
 test('no shipped source contains an absolute drive path or credential literal', () => {
   const files = ['index.js', 'failover.js', 'auto-continue.js', 'client.js', 'cordis.patch.yml']
   for (const name of files) {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, networkInterfaces } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createFailover } from './failover.js'
 import { createAutoContinue } from './auto-continue.js'
@@ -20,8 +20,15 @@ import {
   RESERVED_POOLS,
 } from './lib/pools.js'
 import { createContract, buildManifest, PROTOCOL, normalizeRoute } from './lib/contract.js'
+import {
+  touchConsumers,
+  normalizeConsumers,
+  summarizeConsumers,
+  CONSUMER_TTL_MS,
+} from './lib/consumers.js'
+import { createForwarder, generateKey, maskKey, writeOpenAIResponse } from './lib/forwarder.js'
 
-const PLUGIN_VERSION = '0.2.1'
+const PLUGIN_VERSION = '0.3.0'
 const PROTOCOL_BASE = '/api/model-health/v1'
 
 // [@ 2026-11-07T14:05:00+08:00 | 探测流量必须逃出failover,否则健康结论记在别人头上 | 修复 | index.js#L8-L14 | 关联:failover.js#L1755]
@@ -409,6 +416,9 @@ export function apply(ctx, entryConfig = {}) {
       if (!state.ranking.overrides || typeof state.ranking.overrides !== 'object') state.ranking.overrides = {}
       if (!state.speeds || typeof state.speeds !== 'object') state.speeds = {}
       if (!state.catalogs || typeof state.catalogs !== 'object') state.catalogs = {}
+      // 接入方登记表：谁在用本插件（插件 / 应用 / 侧桥）。过期条目在加载时就清掉，
+      // 免得 state.json 越攒越大。
+      state.consumers = normalizeConsumers(state.consumers, { now: Date.now() })
       // `pet` was the pre-0.2 single pool; keep the alias so older HTTP consumers
       // that read state.json directly still find it, but never write two sources.
       state.pet = state.pools[PET_POOL]
@@ -430,6 +440,50 @@ export function apply(ctx, entryConfig = {}) {
     const tmp = `${statePath}.${process.pid}.tmp`
     await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 })
     await rename(tmp, statePath)
+  }
+
+  // ---- consumer registry (who is attached) -------------------------------------------
+  // 接入方登记：显式 attach()、任何一个自报身份的 HTTP 请求、以及所有侧桥调用。
+  // 落盘用 30s 合并：请求可能每秒来一次，而 state.json 有几百 KB，逐次写盘不值。
+  // 读接口（/v1/consumers、面板）读的是内存，所以延迟只影响「重启后回看历史」。
+  const CONSUMER_FLUSH_MS = 30_000
+  let consumerTimer = null
+  function flushConsumersSoon() {
+    if (consumerTimer) return
+    consumerTimer = setTimeout(() => {
+      consumerTimer = null
+      saveState().catch(() => {})
+    }, CONSUMER_FLUSH_MS)
+    consumerTimer.unref?.()
+  }
+  function touchConsumer(input) {
+    const out = touchConsumers(state.consumers ?? [], input, { now: Date.now(), ttlMs: CONSUMER_TTL_MS })
+    if (!out.changed) return out.entry
+    state.consumers = out.list
+    flushConsumersSoon()
+    return out.entry
+  }
+  function consumersView() {
+    const list = state.consumers ?? []
+    return { consumers: list, summary: summarizeConsumers(list, { now: Date.now() }) }
+  }
+  /** `x-mh-client: name` (recommended) or `?client=name`; empty means "anonymous". */
+  function clientIdOf(req, url) {
+    const header = req?.headers?.['x-mh-client'] ?? req?.headers?.['x-client-id']
+    const value = Array.isArray(header) ? header[0] : header
+    return String(value || url?.searchParams?.get('client') || '').trim()
+  }
+  function touchHttp(req, url, channel, action) {
+    const id = clientIdOf(req, url)
+    const userAgent = String(req?.headers?.['user-agent'] ?? '').slice(0, 80)
+    return touchConsumer({
+      id: id || 'anonymous-http',
+      kind: id ? 'app' : 'unknown',
+      channel,
+      // 匿名流量不编造身份，只留 UA，方便用户认出「这是个没报名字的客户端」
+      label: id ? '' : userAgent,
+      action,
+    })
   }
 
   // 节流时钟：成功跑完（lastRunAt）与「试过但失败」（lastAttemptAt）都算数。
@@ -2336,6 +2390,9 @@ export function apply(ctx, entryConfig = {}) {
             last: snapshot.last,
             history: snapshot.history,
             pool: failover?.poolScopeForSession?.(sessionId) ?? null,
+            // 显式绑定（用户在这个会话里手选的池）。与 `pool` 的区别：
+            // `pool` 是解析后的最终结果（可能来自默认池/工作区规则），`bound` 只代表手选。
+            bound: (sessionId && state.bindings?.[sessionId]) || null,
           })
         }),
       })
@@ -2989,14 +3046,12 @@ export function apply(ctx, entryConfig = {}) {
         return { ok: true, content, toolCalls }
       }
 
-      const disposeBridge = ctx.webServer.register({
-        kind: 'exact',
-        path: `${API_BASE}/bridge/v1/chat/completions`,
-        handler: guard(async (req, res) => {
-          const startedAt = Date.now()
-          bridgeStats.calls += 1
-          const body = (await readJson(req)) ?? {}
-          const messages = bridgeMessages(body)
+      // 侧桥「回答一次」集中在这里：挂载路径和本地转发器共用同一段逻辑。
+      // 两个入口各自演化是最容易出「我的脚本能跑、我的应用不能」这类差异的地方。
+      async function bridgeAnswer(body) {
+        const startedAt = Date.now()
+        bridgeStats.calls += 1
+        const messages = bridgeMessages(body)
           const preferred = typeof body?.model === 'string' ? body.model : ''
           const wantsTools = Array.isArray(body?.tools) && body.tools.length > 0
           const wantsJson = body?.response_format?.type === 'json_object'
@@ -3032,9 +3087,11 @@ export function apply(ctx, entryConfig = {}) {
           const isDegraded = !chosen && !!degraded
           if (!chosen) chosen = degraded
           if (!chosen) {
-            return json(res, 502, {
-              error: { message: 'model-health bridge exhausted: ' + errors.slice(-3).join(' | '), type: 'upstream_unavailable' },
-            })
+            return {
+              ok: false,
+              status: 502,
+              message: 'model-health bridge exhausted: ' + errors.slice(-3).join(' | '),
+            }
           }
           const { route, out } = chosen
           noteBridge('ok', route, {
@@ -3060,52 +3117,39 @@ export function apply(ctx, entryConfig = {}) {
             _routed_model: route.key,
             ...(isDegraded ? { _bridge_degraded: true } : {}),
           }
-          if (body?.stream === true) {
-            res.writeHead(200, {
-              'content-type': 'text/event-stream; charset=utf-8',
-              'cache-control': 'no-cache',
-              connection: 'keep-alive',
+          return { ok: true, payload }
+        }
+
+      const disposeBridge = ctx.webServer.register({
+        kind: 'exact',
+        path: `${API_BASE}/bridge/v1/chat/completions`,
+        handler: guard(async (req, res) => {
+          // 侧桥是最容易被忽略的接入点（OpenAI SDK 直接指过来）。这里也登记，
+          // 面板上就能看到「某应用通过侧桥在用」。
+          touchHttp(req, new URL(req.url ?? '/', 'http://127.0.0.1'), 'bridge', 'bridge/chat')
+          const body = (await readJson(req)) ?? {}
+          const answer = await bridgeAnswer(body)
+          if (!answer.ok) {
+            return json(res, answer.status ?? 502, {
+              error: { message: answer.message, type: 'upstream_unavailable' },
             })
-            const delta = {
-              ...payload,
-              object: 'chat.completion.chunk',
-              choices: [
-                {
-                  index: 0,
-                  delta: {
-                    role: 'assistant',
-                    ...(out.content ? { content: out.content } : {}),
-                    ...(hasTools ? { tool_calls: out.toolCalls } : {}),
-                  },
-                  finish_reason: null,
-                },
-              ],
-            }
-            const tail = {
-              ...payload,
-              object: 'chat.completion.chunk',
-              choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
-            }
-            res.write('data: ' + JSON.stringify(delta) + '\n\n')
-            res.write('data: ' + JSON.stringify(tail) + '\n\n')
-            res.end('data: [DONE]\n\n')
-            return
           }
-          return json(res, 200, payload)
+          return writeOpenAIResponse(res, answer.payload, body)
         }),
       })
 
       const disposeBridgeModels = ctx.webServer.register({
         kind: 'exact',
         path: `${API_BASE}/bridge/v1/models`,
-        handler: guard(async (_req, res) =>
-          json(res, 200, {
+        handler: guard(async (_req, res) => {
+          touchHttp(_req, new URL(_req.url ?? '/', 'http://127.0.0.1'), 'bridge', 'bridge/models')
+          return json(res, 200, {
             object: 'list',
             // 只列真能被桥路由到的模型：`bridge.pool` 生效时这里同步收窄，
             // 调用方拿到什么就能用什么，不会出现「列表里有、真调不通」。
             data: bridgeCandidates().map((c) => ({ id: c.key, object: 'model', owned_by: 'model-health', latency_ms: c.latencyMs })),
-          }),
-        ),
+          })
+        }),
       })
 
       const disposeBridgeStats = ctx.webServer.register({
@@ -3185,8 +3229,122 @@ export function apply(ctx, entryConfig = {}) {
         }),
       })
 
+      // ---- 本地转发器（OpenAI 兼容，独立端口） --------------------------------------
+      // 用户 2026-12-08：「侧桥改造成跟 Our Free Model 插件里的本地转发一样」。
+      // 与挂载在宿主端口下的 /bridge/v1 的区别：这里是**自己的端口、自己的 Key**，
+      // 其它本地工具只要把 baseURL 指过来即可，不需要知道 DSH 的端口与鉴权 cookie。
+      const lanAddresses = () => {
+        const out = []
+        for (const list of Object.values(networkInterfaces())) {
+          for (const item of list ?? []) {
+            if (item?.family === 'IPv4' && !item.internal) out.push(item.address)
+          }
+        }
+        return out
+      }
+      if (!state.bridge || typeof state.bridge !== 'object') state.bridge = {}
+      const bridgeCfg = state.bridge
+      if (!bridgeCfg.key) bridgeCfg.key = generateKey()
+      if (!bridgeCfg.lanKey) bridgeCfg.lanKey = generateKey()
+      if (bridgeCfg.port === undefined || bridgeCfg.port === null) bridgeCfg.port = 0
+      if (bridgeCfg.lanPort === undefined || bridgeCfg.lanPort === null) bridgeCfg.lanPort = 0
+      if (bridgeCfg.lanEnabled === undefined) bridgeCfg.lanEnabled = false
+      if (bridgeCfg.enabled === undefined) bridgeCfg.enabled = settings.bridge?.enabled !== false
+
+      const forwarder = createForwarder({
+        complete: (body) => bridgeAnswer(body),
+        models: () =>
+          bridgeCandidates().map((c) => ({ id: c.key, object: 'model', owned_by: 'model-health', latency_ms: c.latencyMs })),
+        onRequest: ({ lane, client, payload, latencyMs }) => {
+          // 转发器同样登记接入方：否则「谁在用」会漏掉最大的一类调用者。
+          touchConsumer({
+            id: client || 'forwarder-' + lane,
+            kind: client ? 'app' : 'unknown',
+            channel: 'bridge',
+            label: client ? '' : '本地转发（未自报身份）',
+            action: 'forwarder/' + lane,
+          })
+          const route = splitPoolKey(payload?.model ?? '')
+          if (route) noteBridge('ok', route, { latencyMs, lane })
+        },
+        onBound: (lane, port) => {
+          // 只钉一次：0 → 真实端口。之后保存/对比都按固定值走，重启不再漂移。
+          if (!port) return
+          if (lane === 'local' && Number(bridgeCfg.port) === 0) {
+            bridgeCfg.port = port
+            void saveState().catch(() => {})
+          }
+          if (lane === 'lan' && Number(bridgeCfg.lanPort) === 0) {
+            bridgeCfg.lanPort = port
+            void saveState().catch(() => {})
+          }
+        },
+        logger: ctx.logger,
+      })
+      forwarder.apply(bridgeCfg)
+      void saveState().catch(() => {})
+
+      const bridgeView = () => {
+        const snapshot = forwarder.status()
+        const lan = lanAddresses()
+        const boundLan = snapshot.bound.lan
+        return {
+          ok: true,
+          enabled: snapshot.enabled,
+          port: snapshot.port,
+          listening: snapshot.listening.local,
+          boundPort: snapshot.bound.local,
+          baseUrl: snapshot.listening.local ? `http://127.0.0.1:${snapshot.bound.local}/v1` : '',
+          key: snapshot.key,
+          keyMasked: maskKey(snapshot.key),
+          pool: settings.bridge?.pool ?? '',
+          candidates: bridgeCandidates().length,
+          served: snapshot.served,
+          inflight: snapshot.inflight,
+          errors: snapshot.errors,
+          lan: {
+            enabled: snapshot.lanEnabled,
+            port: snapshot.lanPort,
+            listening: snapshot.listening.lan,
+            boundPort: boundLan,
+            baseUrl: snapshot.listening.lan && lan.length ? `http://${lan[0]}:${boundLan}/v1` : '',
+            addresses: snapshot.listening.lan ? lan.map((ip) => `http://${ip}:${boundLan}/v1`) : [],
+            key: snapshot.lanKey,
+            keyMasked: maskKey(snapshot.lanKey),
+          },
+        }
+      }
+
+      const disposeBridgeConfig = ctx.webServer.register({
+        kind: 'exact',
+        path: `${API_BASE}/bridge/config`,
+        handler: guard(async (req, res) => {
+          const method = (req.method ?? 'GET').toUpperCase()
+          if (method === 'GET') return json(res, 200, bridgeView())
+          const body = (await readJson(req)) ?? {}
+          const clampPort = (value) => {
+            const port = Number(value)
+            if (!Number.isFinite(port)) return undefined
+            return Math.max(0, Math.min(65535, Math.trunc(port)))
+          }
+          if (typeof body.enabled === 'boolean') bridgeCfg.enabled = body.enabled
+          const nextPort = clampPort(body.port)
+          if (nextPort !== undefined) bridgeCfg.port = nextPort
+          if (typeof body.lanEnabled === 'boolean') bridgeCfg.lanEnabled = body.lanEnabled
+          const nextLanPort = clampPort(body.lanPort)
+          if (nextLanPort !== undefined) bridgeCfg.lanPort = nextLanPort
+          if (body.regenerate === 'local') bridgeCfg.key = generateKey()
+          if (body.regenerate === 'lan') bridgeCfg.lanKey = generateKey()
+          await saveState()
+          forwarder.apply(bridgeCfg)
+          return json(res, 200, bridgeView())
+        }),
+      })
+
       return () => {
+        forwarder.dispose()
         disposeState()
+        disposeBridgeConfig()
         disposeDiscover()
         disposeTest()
         disposeAuto()
@@ -3370,6 +3528,8 @@ export function apply(ctx, entryConfig = {}) {
           ? url.pathname.slice(PROTOCOL_BASE.length).replace(/^\/+|\/+$/g, '')
           : ''
         const method = (req.method ?? 'GET').toUpperCase()
+        // 谁在调：自报身份（x-mh-client / ?client=）就按身份记，否则归到 anonymous-http。
+        touchHttp(req, url, 'http', action || 'index')
         if (action === 'manifest') return json(res, 200, buildManifest({ version: PLUGIN_VERSION }))
         if (action === 'status') {
           return json(res, 200, {
@@ -3403,7 +3563,23 @@ export function apply(ctx, entryConfig = {}) {
             autoContinue: autoContinue?.status?.() ?? null,
             pools: Object.values(pools()).map((pool) => ({ name: pool.name, count: pool.models.length })),
             bridge: { enabled: settings.bridge?.enabled !== false },
+            consumers: consumersView().summary,
           })
+        }
+        if (action === 'consumers') {
+          if (method === 'GET') return json(res, 200, { ok: true, protocol: PROTOCOL, ...consumersView() })
+          // POST = 自报身份（插件/应用在启动时登记一次）。历史由 TTL 与上限维护，不提供清空。
+          const body = (await readJson(req)) ?? {}
+          const entry = touchConsumer({
+            id: body.id,
+            kind: body.kind,
+            channel: body.channel || 'http',
+            label: body.label,
+            pool: body.pool,
+            action: 'attach',
+          })
+          if (!entry) return json(res, 400, { ok: false, error: 'id is required' })
+          return json(res, 200, { ok: true, consumer: entry })
         }
         if (action === 'models' || action === 'ranking') return json(res, 200, { ok: true, models: await v1Models(url.searchParams) })
         if (action === 'health') {
@@ -3489,11 +3665,27 @@ export function apply(ctx, entryConfig = {}) {
         models: async (options = {}) => ({ ok: true, models: await v1Models(new URLSearchParams(options?.pool ? { pool: String(options.pool) } : {})) }),
         ranking: async (options = {}) => ({ ok: true, models: (await v1Models(new URLSearchParams(options?.pool ? { pool: String(options.pool) } : {}))).sort((a, b) => b.rank - a.rank) }),
         pick: async (input = {}) => {
+          if (input?.client) {
+            touchConsumer({
+              id: input.client,
+              kind: input.kind || 'plugin',
+              channel: 'in-process',
+              label: input.label,
+              pool: input.pool,
+              action: 'pick',
+            })
+          }
           const out = await v1Pick(input)
           return out.ok ? out.route : undefined
         },
-        reportSuccess: (input = {}) => v1Report({ ...input, ok: true }),
-        reportFailure: (input = {}) => v1Report({ ...input, ok: false }),
+        reportSuccess: (input = {}) => {
+          if (input?.client) touchConsumer({ id: input.client, kind: input.kind || 'plugin', channel: 'in-process', pool: input.pool, action: 'report' })
+          return v1Report({ ...input, ok: true })
+        },
+        reportFailure: (input = {}) => {
+          if (input?.client) touchConsumer({ id: input.client, kind: input.kind || 'plugin', channel: 'in-process', pool: input.pool, action: 'report' })
+          return v1Report({ ...input, ok: false })
+        },
         health: (input = {}) => {
           const route = normalizeRoute(input)
           if (!route) return { ok: false, error: 'health needs { provider, model }' }
@@ -3536,6 +3728,20 @@ export function apply(ctx, entryConfig = {}) {
         },
         cooldowns: () => ({ ok: true, cooldowns: failover ? Object.entries(failover.status().cooldowns ?? {}).map(([key, value]) => ({ key, ...value })) : [] }),
         bridge: () => ({ ok: true, enabled: settings.bridge?.enabled !== false, pool: settings.bridge?.pool ?? '' }),
+        // 接入方登记（docs/INTEGRATION.md「接入后怎么被看见」）：
+        // 插件在 apply() 里调一次 attach({ id }) 就会出现在面板「接入方」里。
+        attach: (input = {}) => {
+          const entry = touchConsumer({
+            id: input.id,
+            kind: input.kind || 'plugin',
+            channel: input.channel || 'in-process',
+            label: input.label,
+            pool: input.pool,
+            action: 'attach',
+          })
+          return entry ? { ok: true, consumer: entry } : { ok: false, error: 'attach needs { id }' }
+        },
+        consumers: () => ({ ok: true, ...consumersView() }),
       })
       ctx.provide('modelHealth', api)
       contractApi = api

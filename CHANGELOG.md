@@ -4,6 +4,39 @@ All notable changes to this project are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] — 2026-12-08
+
+Turned the plugin into something other tools can actually consume, and gave each session
+its own model pool without touching config.
+
+### Added
+
+- **Pick a pool from the composer.** Clicking the “Auto” button now opens a menu with the
+  auto switch plus **every model pool**; choosing one binds *that session* to the pool and
+  turns Auto on. “Follow default” clears the binding. `GET /switch-status` gained a `bound`
+  field so the menu shows the explicit binding, not the resolved one.
+- **Attached clients are visible.** `attach()` / `x-mh-client` / `?client=` / bridge traffic
+  are recorded in `state.consumers` (30-day TTL, 200 rows, 30-second merged writes) and shown
+  in the new “Attached clients” card and `GET/POST /v1/consumers`. Requests that do not
+  identify themselves are grouped as `anonymous-http` instead of pretending the list is empty.
+- **Local forwarder on its own port** (`lib/forwarder.js`): `/v1/models`,
+  `/v1/chat/completions`, `/health`, Bearer **or** `x-api-key`, SSE when `stream: true`,
+  optional LAN relay with a separate key, `port: 0` pinned to the real port on first bind.
+  Config lives at `GET/POST /api/model-health/bridge/config`; the panel shows the listen
+  address, port, base URL, masked key (show/copy/regenerate), a copy-ready `curl` sample and
+  the LAN warning.
+- **`docs/INTEGRATION.md`** — how to attach (code or prompt), what each channel does and does
+  not do, and whether attaching implies automatic switching (it does not; see its §6).
+
+### Changed
+
+- Pool names accept any language (`可用中文`), 1–32 code points, still rejecting leading
+  symbols, spaces and emoji so names stay unambiguous in URLs and files.
+- `/v1/models` and `/v1/ranking` annotate rows with `?pool=` without dropping any, so a client
+  can tell “in my pool” from “available”; filtering happens in `pick` and `healthy=1`.
+- The mounted `/api/model-health/bridge/v1` and the standalone forwarder share one
+  `bridgeAnswer` + `writeOpenAIResponse`, so they cannot drift apart.
+
 ## [0.2.1] — 2026-12-08
 
 Fixes found by running 0.2.0 on a live host rather than by reading the code.
