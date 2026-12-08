@@ -3242,49 +3242,65 @@ export function apply(ctx, entryConfig = {}) {
         }
         return out
       }
-      if (!state.bridge || typeof state.bridge !== 'object') state.bridge = {}
-      const bridgeCfg = state.bridge
-      if (!bridgeCfg.key) bridgeCfg.key = generateKey()
-      if (!bridgeCfg.lanKey) bridgeCfg.lanKey = generateKey()
-      if (bridgeCfg.port === undefined || bridgeCfg.port === null) bridgeCfg.port = 0
-      if (bridgeCfg.lanPort === undefined || bridgeCfg.lanPort === null) bridgeCfg.lanPort = 0
-      if (bridgeCfg.lanEnabled === undefined) bridgeCfg.lanEnabled = false
-      if (bridgeCfg.enabled === undefined) bridgeCfg.enabled = settings.bridge?.enabled !== false
+      // 必须先加载状态再建转发器：ensureLoaded 会**整体替换** state 对象，
+      // 先写 state.bridge 再加载的话，写进去的 Key 和端口会随旧对象一起丢掉
+      // （实测表现：面板有 Key，state.json 里没有 bridge，重启后 Key 又变了）。
+      let forwarder = null
+      let bridgeCfg = null
+      let bridgeSetupError = ''
+      const bridgeReady = ensureLoaded()
+        .then(() => {
+          if (!state.bridge || typeof state.bridge !== 'object' || Array.isArray(state.bridge)) state.bridge = {}
+          bridgeCfg = state.bridge
+          if (!bridgeCfg.key) bridgeCfg.key = generateKey()
+          if (!bridgeCfg.lanKey) bridgeCfg.lanKey = generateKey()
+          if (bridgeCfg.port === undefined || bridgeCfg.port === null) bridgeCfg.port = 0
+          if (bridgeCfg.lanPort === undefined || bridgeCfg.lanPort === null) bridgeCfg.lanPort = 0
+          if (bridgeCfg.lanEnabled === undefined) bridgeCfg.lanEnabled = false
+          if (bridgeCfg.enabled === undefined) bridgeCfg.enabled = settings.bridge?.enabled !== false
 
-      const forwarder = createForwarder({
-        complete: (body) => bridgeAnswer(body),
-        models: () =>
-          bridgeCandidates().map((c) => ({ id: c.key, object: 'model', owned_by: 'model-health', latency_ms: c.latencyMs })),
-        onRequest: ({ lane, client, payload, latencyMs }) => {
-          // 转发器同样登记接入方：否则「谁在用」会漏掉最大的一类调用者。
-          touchConsumer({
-            id: client || 'forwarder-' + lane,
-            kind: client ? 'app' : 'unknown',
-            channel: 'bridge',
-            label: client ? '' : '本地转发（未自报身份）',
-            action: 'forwarder/' + lane,
+          forwarder = createForwarder({
+            complete: (body) => bridgeAnswer(body),
+            models: () =>
+              bridgeCandidates().map((c) => ({ id: c.key, object: 'model', owned_by: 'model-health', latency_ms: c.latencyMs })),
+            onRequest: ({ lane, client, payload, latencyMs }) => {
+              // 转发器同样登记接入方：否则「谁在用」会漏掉最大的一类调用者。
+              touchConsumer({
+                id: client || 'forwarder-' + lane,
+                kind: client ? 'app' : 'unknown',
+                channel: 'bridge',
+                label: client ? '' : '本地转发（未自报身份）',
+                action: 'forwarder/' + lane,
+              })
+              const route = splitPoolKey(payload?.model ?? '')
+              if (route) noteBridge('ok', route, { latencyMs, lane })
+            },
+            onBound: (lane, port) => {
+              // 把真实端口落盘，重启后仍绑同一个端口，其它工具的 base URL 不用改。
+              if (!port || !bridgeCfg) return
+              if (lane === 'local' && Number(bridgeCfg.port) === 0) {
+                bridgeCfg.port = port
+                void saveState().catch(() => {})
+              }
+              if (lane === 'lan' && Number(bridgeCfg.lanPort) === 0) {
+                bridgeCfg.lanPort = port
+                void saveState().catch(() => {})
+              }
+            },
+            logger: ctx.logger,
           })
-          const route = splitPoolKey(payload?.model ?? '')
-          if (route) noteBridge('ok', route, { latencyMs, lane })
-        },
-        onBound: (lane, port) => {
-          // 只钉一次：0 → 真实端口。之后保存/对比都按固定值走，重启不再漂移。
-          if (!port) return
-          if (lane === 'local' && Number(bridgeCfg.port) === 0) {
-            bridgeCfg.port = port
-            void saveState().catch(() => {})
-          }
-          if (lane === 'lan' && Number(bridgeCfg.lanPort) === 0) {
-            bridgeCfg.lanPort = port
-            void saveState().catch(() => {})
-          }
-        },
-        logger: ctx.logger,
-      })
-      forwarder.apply(bridgeCfg)
-      void saveState().catch(() => {})
+          forwarder.apply(bridgeCfg)
+          void saveState().catch(() => {})
+        })
+        .catch((error) => {
+          bridgeSetupError = String(error?.message ?? error)
+          ctx.logger?.warn?.(`[model-health] forwarder setup failed: ${bridgeSetupError}`)
+        })
 
       const bridgeView = () => {
+        if (!forwarder || !bridgeCfg) {
+          return { ok: false, error: bridgeSetupError || 'forwarder is starting', listening: false, candidates: 0 }
+        }
         const snapshot = forwarder.status()
         const lan = lanAddresses()
         const boundLan = snapshot.bound.lan
@@ -3319,6 +3335,10 @@ export function apply(ctx, entryConfig = {}) {
         kind: 'exact',
         path: `${API_BASE}/bridge/config`,
         handler: guard(async (req, res) => {
+          await bridgeReady
+          if (!forwarder || !bridgeCfg) {
+            return json(res, 503, { ok: false, error: bridgeSetupError || 'forwarder is starting' })
+          }
           const method = (req.method ?? 'GET').toUpperCase()
           if (method === 'GET') return json(res, 200, bridgeView())
           const body = (await readJson(req)) ?? {}
@@ -3342,7 +3362,7 @@ export function apply(ctx, entryConfig = {}) {
       })
 
       return () => {
-        forwarder.dispose()
+        forwarder?.dispose?.()
         disposeState()
         disposeBridgeConfig()
         disposeDiscover()

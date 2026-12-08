@@ -132,9 +132,10 @@ test('an unchanged config does not bounce the port', async (t) => {
   const cfg = { enabled: true, port: 0, key: 'k' }
   forwarder.apply(cfg)
   const first = await waitReady(forwarder)
-  // 同样的配置再来一次：端口不能变（否则其它工具的配置会突然失效）
-  const again = forwarder.apply({ ...cfg, port: 0 })
+  // 再次保存时传的是已经钉住的真实端口：不能重启监听，否则其它工具的配置会突然失效。
+  const again = forwarder.apply({ ...cfg, port: forwarder.status().port })
   assert.equal(again.bound.local, first)
+  assert.equal(again.port, first)
 })
 
 test('a bound port is pinned so the base URL survives a restart', async (t) => {
@@ -144,9 +145,11 @@ test('a bound port is pinned so the base URL survives a restart', async (t) => {
   forwarder.apply({ enabled: true, port: 0, key: 'k' })
   const port = await waitReady(forwarder)
   assert.deepEqual(pins, [['local', port]])
+  // 面板读的是 status().port：port 0 必须被替换成真实端口，否则两边数字对不上。
+  assert.equal(forwarder.status().port, port)
 })
 
-test('a fixed port is reported as-is and not treated as a new bind', async (t) => {
+test('re-applying the pinned port does not bounce the listener', async (t) => {
   const pins = []
   const forwarder = makeForwarder({ onBound: (lane, port) => pins.push([lane, port]) })
   t.after(() => forwarder.dispose())
@@ -154,9 +157,8 @@ test('a fixed port is reported as-is and not treated as a new bind', async (t) =
   const port = await waitReady(forwarder)
   pins.length = 0
   forwarder.apply({ enabled: true, port, key: 'k' })
-  await waitReady(forwarder)
   assert.equal(forwarder.status().bound.local, port)
-  assert.deepEqual(pins, [['local', port]])
+  assert.deepEqual(pins, [], 'nothing changed, so nothing should rebind')
 })
 
 test('LAN stays off unless asked, and uses its own key', async (t) => {
