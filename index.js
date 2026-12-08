@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { homedir, networkInterfaces } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -435,11 +435,26 @@ export function apply(ctx, entryConfig = {}) {
     return loaded
   }
 
+  // 并发写盘必须串行 + 唯一临时名：原来的固定 `${pid}.tmp` 会在两个 saveState
+  // 同时进行时互相 rename 掉，后到的那个直接 ENOENT（实测表现：面板里点「绑定池」报 500）。
+  let saveSeq = 0
+  let saveChain = Promise.resolve()
   async function saveState() {
-    await mkdir(dirname(statePath), { recursive: true })
-    const tmp = `${statePath}.${process.pid}.tmp`
-    await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 })
-    await rename(tmp, statePath)
+    const run = async () => {
+      await mkdir(dirname(statePath), { recursive: true })
+      const tmp = `${statePath}.${process.pid}.${(saveSeq += 1)}.tmp`
+      try {
+        await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 })
+        await rename(tmp, statePath)
+      } catch (error) {
+        try {
+          await unlink(tmp)
+        } catch {}
+        throw error
+      }
+    }
+    saveChain = saveChain.then(run, run)
+    return saveChain
   }
 
   // ---- consumer registry (who is attached) -------------------------------------------
