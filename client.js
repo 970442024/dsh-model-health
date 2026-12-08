@@ -1973,7 +1973,15 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                   onClick: () => applyPool(null),
                 },
                 h('span', { className: 'mh-auto-item-name' }, t('autoMenuFollow')),
-                h('span', { className: 'mh-auto-item-meta' }, bound ? resolvedPool || '' : resolvedPool || t('autoMenuDefault')),
+                h(
+                  'span',
+                  { className: 'mh-auto-item-meta' },
+                  bound
+                    ? resolvedPool || ''
+                    : resolvedPool && resolvedPool !== 'session'
+                      ? `${t('autoMenuDefault')} · ${resolvedPool}`
+                      : t('autoMenuDefault'),
+                ),
               ),
               (pools ?? [])
                 .filter((pool) => pool && pool.name && pool.name !== 'session')

@@ -2393,10 +2393,20 @@ export function apply(ctx, entryConfig = {}) {
         kind: 'exact',
         path: `${API_BASE}/switch-status`,
         handler: guard(async (req, res) => {
+          await ensureLoaded()
           let sessionId = ''
           try {
             sessionId = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('sessionId') ?? ''
           } catch {}
+          // 解析真实池名（bound 只是「手选」，pool 是「最终生效」）：
+          // 会话可能通过默认池 / 工作区规则拿到池，菜单要能如实显示。
+          let cwd = ''
+          try {
+            const sessions = ctx.sessions ?? (typeof ctx.get === 'function' ? ctx.get('sessions') : undefined)
+            const session = sessionId && sessions?.get ? await sessions.get(sessionId) : undefined
+            cwd = String(session?.header?.cwd ?? '')
+          } catch {}
+          const resolved = poolForSession({ session: { id: sessionId, header: { cwd } } })
           const snapshot = switchSnapshot(sessionId)
           return json(res, 200, {
             ok: true,
@@ -2404,7 +2414,7 @@ export function apply(ctx, entryConfig = {}) {
             enabled: snapshot.enabled,
             last: snapshot.last,
             history: snapshot.history,
-            pool: failover?.poolScopeForSession?.(sessionId) ?? null,
+            pool: failover?.poolScopeForSession?.(sessionId)?.name ?? resolved?.name ?? null,
             // 显式绑定（用户在这个会话里手选的池）。与 `pool` 的区别：
             // `pool` 是解析后的最终结果（可能来自默认池/工作区规则），`bound` 只代表手选。
             bound: (sessionId && state.bindings?.[sessionId]) || null,
