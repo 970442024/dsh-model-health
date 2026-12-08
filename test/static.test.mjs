@@ -177,6 +177,45 @@ test('the bridge is a standalone forwarder with its own key', () => {
   assert.ok(forwarder.includes('onBound'), 'the bound port must be reported so it can be pinned')
 })
 
+test('pools can be created and deleted, not just edited', () => {
+  const index = code('index.js')
+  const client = code('client.js')
+  // 用户 2026-12-08：「要可新建可删除」。
+  // 新建走 POST /pools {name}（空池也要落盘），删除走 {name, delete:true}；
+  // 两条路径都必须存在于 v1 契约、旧路由、进程内 setPool 三个入口，
+  // 否则「面板能删、API 删不掉」这种不对称会再出现一次。
+  const deleteBranches = index.match(/delete === true/g) ?? []
+  assert.ok(deleteBranches.length >= 3, `expected delete support in v1, legacy and setPool, got ${deleteBranches.length}`)
+  assert.ok(index.includes("error: 'reserved pool cannot be deleted'"), 'reserved pools must be protected')
+  assert.ok(client.includes("body: JSON.stringify({ name: poolName, delete: true })"), 'the panel needs a delete action')
+  assert.ok(client.includes("body: JSON.stringify({ name })"), 'creating a pool must persist it, not only switch tabs')
+  assert.ok(client.includes('poolDeleteConfirm'), 'deleting must ask for confirmation')
+})
+
+test('every feature can be switched off and back on at runtime', () => {
+  const index = code('index.js')
+  const client = code('client.js')
+  // 用户 2026-12-08：「功能要可开启可关闭」。
+  // 开关只写 state.prefs，绝不调用 settings.update（那会热重载并打断在跑的会话）。
+  assert.ok(index.includes('PREF_DEFAULTS'), 'the plugin needs a defaults table for its switches')
+  assert.ok(index.includes('state.prefs'), 'the switches must persist somewhere')
+  assert.ok(!/applyPrefs[\s\S]{0,400}settings\.update/.test(index), 'flipping a switch must not write host settings')
+  assert.ok(index.includes('prefCache.healthScan === false'), 'scheduled probing must honour the switch')
+  assert.ok(client.includes("request('/prefs'"), 'the panel must read the switches')
+  assert.ok(client.includes('FeatureSwitches'), 'the panel needs a switch card')
+})
+
+test('the default pool means every available model', () => {
+  const index = code('index.js')
+  const client = code('client.js')
+  // 用户 2026-12-08：「默认池是全部可用模型，其它由用户自定义模型池」。
+  // 保留池 session 只是内部名字，对外一律回报 null，UI 显示成「全部可用模型」。
+  assert.ok(index.includes('name === SESSION_POOL ? null : name'), 'switch-status must hide the internal default pool name')
+  assert.ok(index.includes('rawPool === SESSION_POOL ? null : rawPool'), 'pet-scope must do the same')
+  assert.ok(client.includes("autoMenuAll"), 'the Auto menu must say “all available models” instead of a pool name')
+  assert.ok(client.includes(".filter((item) => item.name !== 'session')"), 'the editor must not offer the unrestricted default as a pool')
+})
+
 test('no shipped source contains an absolute drive path or credential literal', () => {
   const files = ['index.js', 'failover.js', 'auto-continue.js', 'client.js', 'cordis.patch.yml']
   for (const name of files) {

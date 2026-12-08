@@ -211,22 +211,43 @@ cordis 的 `get` 会按 strict 语义返回 `undefined`，那一刻做判断会�
 
 ```jsonc
 {
-  "name": "my-pool",          // 必填，[A-Za-z0-9._-]，最长 32
+  "name": "my-pool",          // 必填，Unicode 字母/数字开头，最长 32
   "models": ["p/m", "p/n"],   // 整体替换（可选）
   "add": ["p/x"],             // 追加（可选）
   "remove": ["p/y"],          // 移除（可选，会记一条 watch 供恢复）
   "autoMode": true,           // 该池会话强制自动切换
   "enforce": true,            // 拦截池外模型
   "tierLock": "prefer",
-  "restrictWhenEmpty": true   // 空池 = 空集，绝不回退全量目录
+  "restrictWhenEmpty": true,  // 空池 = 空集，绝不回退全量目录
+  "delete": true              // 删除该池（保留池 pet / session 会被拒绝）
 }
 ```
+
+**默认池 = 全部可用模型。** 内部保留池 `session` 不对用户暴露：
+`GET /pools` 的 `defaultPool` 仍是它，但 `switch-status` / `pet-scope` 会把它的名字
+报告成 `null`。想限制自动切换范围，就新建一个池并把会话绑上去。
 
 ### 3.9 `POST /bind`
 
 ```jsonc
 { "sessionId": "ses_xxx", "pool": "my-pool" }   // pool: null 或 "" 解除绑定
 ```
+
+### 3.9.1 `GET /prefs` / `POST /prefs`
+
+插件的功能开关，落盘在 `state.prefs`，**不写宿主 settings**（不会热重载）。
+
+```jsonc
+{ "failover": true, "autoContinue": true, "healthScan": true }
+```
+
+| 键 | 关掉之后 |
+| --- | --- |
+| `failover` | 不再主动切换模型；`agent/request-error` 的兜底也一并关闭 |
+| `autoContinue` | 截断 / 断网中断后不再补发「继续」 |
+| `healthScan` | 停止 6 小时定时全量探测，只剩手动「一键检测」 |
+
+旧接口 `/failover {enabled}` 与 `/auto-continue {enabled}` 仍可用，且会写入同一份 prefs。
 
 ### 3.10 `GET /cooldowns` / `GET /bridge`
 

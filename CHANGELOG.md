@@ -4,6 +4,36 @@ All notable changes to this project are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] — 2026-12-08
+
+Two things the panel was missing: pools you can throw away, and capabilities you can turn off.
+
+### Added
+
+- **Delete a pool.** `POST /pools { name, delete: true }` (also `/v1/pools` and
+  in-process `setPool({ delete: true })`). Reserved pools (`pet`, the internal `session`
+  default) are refused, the pool's selection is dropped and any session bound to it is
+  unbound. The editor got a **Delete** button with a confirmation prompt.
+- **Create persists immediately.** A new, still-empty pool used to exist only as a local
+  tab; it is now written to `state.json` on creation, so it survives a restart.
+- **Feature switches.** `GET/POST /api/model-health/prefs` (and `/v1/prefs`,
+  in-process `prefs()` / `setPrefs()`) with three independent toggles, persisted in
+  `state.prefs`:
+  - `failover` — automatic model switching,
+  - `autoContinue` — continue after a truncated or interrupted turn,
+  - `healthScan` — the 6-hourly full probe.
+  The panel renders them in a new “Feature switches” card. Flipping one **never** calls
+  `settings.update` (that hot-reloads the plugin graph and kills in-flight sessions);
+  the old `/failover` and `/auto-continue` endpoints now write the same prefs so the two
+  cannot disagree after a restart.
+
+### Changed
+
+- **The default pool means every available model.** The internal `session` pool is no
+  longer surfaced as a pool: `switch-status` and `pet-scope` report `null`, the Auto menu
+  says “All available models”, and the editor no longer offers it as something to restrict.
+  Restriction is opt-in by creating a pool.
+
 ## [0.3.0] — 2026-12-08
 
 Turned the plugin into something other tools can actually consume, and gave each session

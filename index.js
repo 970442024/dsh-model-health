@@ -28,7 +28,7 @@ import {
 } from './lib/consumers.js'
 import { createForwarder, generateKey, maskKey, writeOpenAIResponse } from './lib/forwarder.js'
 
-const PLUGIN_VERSION = '0.3.0'
+const PLUGIN_VERSION = '0.3.1'
 const PROTOCOL_BASE = '/api/model-health/v1'
 
 // [@ 2026-11-07T14:05:00+08:00 | 探测流量必须逃出failover,否则健康结论记在别人头上 | 修复 | index.js#L8-L14 | 关联:failover.js#L1755]
@@ -365,6 +365,49 @@ export function apply(ctx, entryConfig = {}) {
     // 自动续写失败不允许拖垮健康检测与 failover
     ctx.logger?.warn?.('model-health: auto-continue 初始化失败 ' + String(error?.message ?? error))
   }
+
+  // ---- 功能开关（持久化在 state.prefs）--------------------------------------------
+  // 用户 2026-12-08：「功能要可开启可关闭」。
+  // 这些开关只改本插件的运行时行为，**绝不**调用 settings.update ——
+  // 那会热重载插件图，把正在跑的会话/子代理上下文打断（AGENTS §10/§12）。
+  // 落盘走 state.prefs（与 state.json 一起走 saveState 的串行队列）。
+  const PREF_DEFAULTS = { failover: true, autoContinue: true, healthScan: true }
+  const prefCache = { ...PREF_DEFAULTS }
+  function prefsOf() {
+    const out = { ...PREF_DEFAULTS }
+    const raw = state?.prefs
+    if (raw && typeof raw === 'object') {
+      for (const key of Object.keys(PREF_DEFAULTS)) {
+        if (typeof raw[key] === 'boolean') out[key] = raw[key]
+      }
+    }
+    return out
+  }
+  function applyPrefs(next, options = {}) {
+    Object.assign(prefCache, prefsOf(), next && typeof next === 'object' ? next : {})
+    for (const key of Object.keys(prefCache)) {
+      if (typeof prefCache[key] !== 'boolean') prefCache[key] = PREF_DEFAULTS[key] ?? true
+    }
+    try {
+      failover?.update({ enabled: prefCache.failover !== false })
+    } catch (error) {
+      ctx.logger?.warn?.('model-health: 应用自动切换开关失败 ' + String(error?.message ?? error))
+    }
+    try {
+      autoContinue?.update({ enabled: prefCache.autoContinue !== false })
+    } catch (error) {
+      ctx.logger?.warn?.('model-health: 应用自动续写开关失败 ' + String(error?.message ?? error))
+    }
+    if (options.persist === true) {
+      state.prefs = { ...prefCache }
+      void saveState().catch(() => {})
+    }
+    return { ...prefCache }
+  }
+  // state 在 ensureLoaded 里会被整体替换，所以开关必须等加载完再应用一次。
+  void ensureLoaded()
+    .then(() => applyPrefs(prefsOf()))
+    .catch(() => {})
 
   // [@ 2026-11-29T22:45:00+08:00 | 通道级失败被落盘成error+disabled,重启也回不来 | 修复 | index.js#L265-L300]
   // 2026-11-29 21:42 那一轮把整批 "Connection error." 写成 error 并 disable 落盘。
@@ -2171,6 +2214,7 @@ export function apply(ctx, entryConfig = {}) {
       if (Number.isFinite(refreshHours) && refreshHours > 0) {
         const tickRefresh = () => {
           try {
+            if (prefCache.healthScan === false) return
             if (running) return
             if (Date.now() - lastProbeClock() < refreshHours * 3600_000) return
             void startProbe().catch?.((error) => {
@@ -2195,7 +2239,9 @@ export function apply(ctx, entryConfig = {}) {
         path: `${API_BASE}/auto`,
         handler: guard(async (_req, res) => {
           await ensureLoaded()
-          if (!settings.autoTestOnSession) return json(res, 200, { skipped: 'disabled', ...(await publicState()) })
+          if (!settings.autoTestOnSession || prefCache.healthScan === false) {
+            return json(res, 200, { skipped: 'disabled', ...(await publicState()) })
+          }
           // 方案 3 第三条触发：面板打开 / 会话开始都会打到这里。
           // 全量被节流或正在跑时，至少把「已选的那几个」复测一遍（1 token/个），
           // 让「当前可用」不会停在 6 小时前的旧结论上。
@@ -2414,7 +2460,13 @@ export function apply(ctx, entryConfig = {}) {
             enabled: snapshot.enabled,
             last: snapshot.last,
             history: snapshot.history,
-            pool: failover?.poolScopeForSession?.(sessionId)?.name ?? resolved?.name ?? null,
+            // 默认池 = 全部可用模型（`session` 是不做任何限制的保留池）。
+            // 对外统一回报 null，UI 会显示成「全部可用模型」，避免用户以为
+            // 默认被某个自定义池限制住了。
+            pool: (() => {
+              const name = failover?.poolScopeForSession?.(sessionId)?.name ?? resolved?.name ?? null
+              return name === SESSION_POOL ? null : name
+            })(),
             // 显式绑定（用户在这个会话里手选的池）。与 `pool` 的区别：
             // `pool` 是解析后的最终结果（可能来自默认池/工作区规则），`bound` 只代表手选。
             bound: (sessionId && state.bindings?.[sessionId]) || null,
@@ -2471,7 +2523,9 @@ export function apply(ctx, entryConfig = {}) {
           } catch {}
           const resolved = poolForSession({ session: { id: sessionId, header: { cwd } } })
           const fromRequest = failover?.poolScopeForSession?.(sessionId)
-          const pool = fromRequest?.name ?? resolved.name ?? null
+          const rawPool = fromRequest?.name ?? resolved.name ?? null
+          // 默认池（session）= 全部可用模型，对外统一报 null，不制造「被某个池限制住」的错觉。
+          const pool = rawPool === SESSION_POOL ? null : rawPool
           const enforce = fromRequest ? fromRequest.enforce === true : resolved.enforce === true
           const autoMode = resolved.autoMode === true
           json(res, 200, {
@@ -2535,6 +2589,9 @@ export function apply(ctx, entryConfig = {}) {
           }
           const body = (await readJson(req)) ?? {}
           if (body.clear === true) return json(res, 200, { ok: true, ...failover.clearCooldowns() })
+          // 单一事实来源：开关落盘在 state.prefs。
+          // 旧调用点直接 POST {enabled} 时也要同步，否则重启后 prefs 会把开关翻回去。
+          if (typeof body.enabled === 'boolean') applyPrefs({ failover: body.enabled }, { persist: true })
           return json(res, 200, { ok: true, ...failover.update(body) })
         }),
       })
@@ -2577,7 +2634,31 @@ export function apply(ctx, entryConfig = {}) {
           const method = (req.method ?? 'GET').toUpperCase()
           if (method === 'GET') return json(res, 200, { ok: true, ...autoContinue.status() })
           const body = (await readJson(req)) ?? {}
+          if (typeof body.enabled === 'boolean') applyPrefs({ autoContinue: body.enabled }, { persist: true })
           return json(res, 200, { ok: true, ...autoContinue.update(body) })
+        }),
+      })
+
+      // 功能总开关：自动切换 / 失败后自动续写 / 定时健康检测。
+      // 三个都能「开」也能「关」，关掉只影响本插件行为，不改宿主的任何设置。
+      const disposePrefs = ctx.webServer.register({
+        kind: 'exact',
+        path: `${API_BASE}/prefs`,
+        handler: guard(async (req, res) => {
+          await ensureLoaded()
+          const method = (req.method ?? 'GET').toUpperCase()
+          if (method === 'GET') return json(res, 200, { ok: true, prefs: prefsOf() })
+          const body = (await readJson(req)) ?? {}
+          const patch = {}
+          for (const key of Object.keys(PREF_DEFAULTS)) {
+            if (typeof body[key] === 'boolean') patch[key] = body[key]
+          }
+          if (Object.keys(patch).length === 0) {
+            return json(res, 400, { ok: false, error: 'nothing to update', prefs: prefsOf() })
+          }
+          const prefs = applyPrefs(patch, { persist: true })
+          ctx.emit?.('model-health/prefs', prefs)
+          return json(res, 200, { ok: true, prefs })
         }),
       })
 
@@ -3397,6 +3478,7 @@ export function apply(ctx, entryConfig = {}) {
         disposeFailoverApi()
         disposeAutoMode()
         disposeAutoContinue()
+        disposePrefs()
         disposeDiag()
         disposeFibers()
         disposeCompactionGate()
@@ -3589,6 +3671,8 @@ export function apply(ctx, entryConfig = {}) {
             progress: { ...progress },
             running: Boolean(running),
             lastRunAt: state.lastRunAt,
+            // 功能开关（用户可开可关）：和其它状态一并回报，省一次请求
+            prefs: prefsOf(),
             catalog: {
               providers: ctx.llm.listProviders().length,
               models: Object.values(state.providers ?? {}).reduce((sum, p) => sum + Object.keys(p?.models ?? {}).length, 0),
@@ -3626,6 +3710,20 @@ export function apply(ctx, entryConfig = {}) {
           if (!entry) return json(res, 400, { ok: false, error: 'id is required' })
           return json(res, 200, { ok: true, consumer: entry })
         }
+        if (action === 'prefs') {
+          if (method === 'GET') return json(res, 200, { ok: true, prefs: prefsOf() })
+          const body = (await readJson(req)) ?? {}
+          const patch = {}
+          for (const key of Object.keys(PREF_DEFAULTS)) {
+            if (typeof body[key] === 'boolean') patch[key] = body[key]
+          }
+          if (Object.keys(patch).length === 0) {
+            return json(res, 400, { ok: false, error: 'nothing to update', prefs: prefsOf() })
+          }
+          const prefs = applyPrefs(patch, { persist: true })
+          ctx.emit?.('model-health/prefs', prefs)
+          return json(res, 200, { ok: true, prefs })
+        }
         if (action === 'models' || action === 'ranking') return json(res, 200, { ok: true, models: await v1Models(url.searchParams) })
         if (action === 'health') {
           const providerId = url.searchParams.get('provider') ?? ''
@@ -3653,6 +3751,21 @@ export function apply(ctx, entryConfig = {}) {
           const body = (await readJson(req)) ?? {}
           const name = String(body.name ?? '')
           if (!isPoolName(name)) return json(res, 400, { ok: false, error: 'invalid pool name' })
+          // 删除必须和新建对称：用户要求「可新建可删除」。
+          // 保留池（pet/session）不允许删 —— 它们是运行时的语义锚点，不是用户数据。
+          if (body.delete === true) {
+            if (RESERVED_POOLS.includes(name)) {
+              return json(res, 400, { ok: false, error: 'reserved pool cannot be deleted', name })
+            }
+            const existed = Boolean(pools()[name])
+            delete pools()[name]
+            for (const [sessionId, target] of Object.entries(state.bindings ?? {})) {
+              if (target === name) delete state.bindings[sessionId]
+            }
+            await saveState()
+            ctx.emit?.('model-health/pool', { name, deleted: true })
+            return json(res, 200, { ok: true, deleted: name, existed, pools: Object.keys(pools()) })
+          }
           const pool = poolOf(name)
           if (Array.isArray(body.models)) {
             pool.models = body.models.filter((key) => typeof key === 'string' && splitPoolKey(key))
@@ -3745,10 +3858,29 @@ export function apply(ctx, entryConfig = {}) {
             rank: rankOf(route.provider, route.model) ?? null,
           }
         },
+        prefs: () => ({ ok: true, prefs: prefsOf() }),
+        setPrefs: (input = {}) => {
+          const patch = {}
+          for (const key of Object.keys(PREF_DEFAULTS)) {
+            if (typeof input?.[key] === 'boolean') patch[key] = input[key]
+          }
+          if (Object.keys(patch).length === 0) return { ok: false, error: 'nothing to update', prefs: prefsOf() }
+          return { ok: true, prefs: applyPrefs(patch, { persist: true }) }
+        },
         pools: () => ({ ok: true, pools: Object.values(pools()).map((pool) => poolView(pool, { healthOf: (p, m) => state.providers?.[p]?.models?.[m], rankOf })) }),
         setPool: async (input = {}) => {
           const name = String(input.name ?? '')
           if (!isPoolName(name)) return { ok: false, error: 'invalid pool name' }
+          if (input.delete === true) {
+            if (RESERVED_POOLS.includes(name)) return { ok: false, error: 'reserved pool cannot be deleted' }
+            delete pools()[name]
+            for (const [sessionId, target] of Object.entries(state.bindings ?? {})) {
+              if (target === name) delete state.bindings[sessionId]
+            }
+            await saveState()
+            ctx.emit?.('model-health/pool', { name, deleted: true })
+            return { ok: true, deleted: name, pools: Object.keys(pools()) }
+          }
           const pool = poolOf(name)
           if (Array.isArray(input.models)) pool.models = input.models.filter((key) => typeof key === 'string' && splitPoolKey(key))
           if (Array.isArray(input.add)) restoreToPool(pool, input.add)

@@ -60,13 +60,25 @@
 
 ### 5. 模型池（可选）
 
-- 池 = 一个名字 + 一串 `provider/model`。默认提供 `session`（默认池）与 `pet`（保留名，
-  供旧集成使用），可以自由新建。
+- **默认 = 全部可用模型**：不选任何池时，自动切换在全量可用模型里挑，不需要先建池。
+- 池 = 一个名字 + 一串 `provider/model`，**可新建也可删除**（`pet` 保留名不能删）。
+  删除会一并解绑所有指向它的会话；新建后即使一个模型都没勾也会立刻落盘，重启不丢。
 - 面板支持**搜索、厂商筛选、状态筛选、排序、批量勾选**——几百个模型也不用滚动查找。
 - 会话 → 池的归属：显式绑定 > cwd 前缀规则 > 工作区绑定 > 默认池。
   最省事的绑定方式是**在会话输入框「自动」菜单里直接选池**（见 §4）。
 - 池字段：`autoMode`（该池会话强制自动切换）、`enforce`（拦截池外模型）、
   `tierLock`（切换时优先同档位）、`restrictWhenEmpty`（空池 = 空集，绝不回退全量目录）。
+
+### 5.1 功能开关
+
+面板「功能开关」卡片，或 `GET/POST /api/model-health/prefs`，三个能力各自独立开关、
+落盘在 `state.prefs`、即时生效（不写宿主 settings，不热重载、不需要重启）：
+
+| 开关 | 关掉之后 |
+| --- | --- |
+| `failover` 自动换模型 | 不再主动切换；出错也不兜底 |
+| `autoContinue` 失败后自动续写 | 截断/断网中断后不再补「继续」 |
+| `healthScan` 定时健康检测 | 不再每 6 小时全量探测，只剩手动「一键检测」 |
 
 ### 6. 强弱分级
 
@@ -209,6 +221,12 @@ capability to other plugins through one documented protocol:
 - in-process: `ctx.get('modelHealth')`
 - HTTP JSON: `/api/model-health/v1/*` (self-describing via `/manifest`)
 - OpenAI-compatible: `/api/model-health/bridge/v1/*`
+
+By default automatic switching may use **every available model**; named pools are opt-in
+restrictions you create, and both creation and deletion are exposed in the panel and the API.
+Each capability — automatic switching, continue-after-failure, scheduled health checks — has its
+own persisted switch (`/api/model-health/prefs`), so it can be turned off without a restart and
+without touching host settings.
 
 No vendor names, credentials, machine paths or third-party integrations are baked in. See
 [`docs/API.md`](docs/API.md) for the integration contract and `LICENSE` (MIT).

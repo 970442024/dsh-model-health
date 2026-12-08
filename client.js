@@ -27,6 +27,7 @@ window.__ModuleLoader__.load({
         autoMenuPool: '本会话模型池',
         autoMenuFollow: '跟随默认',
         autoMenuDefault: '默认池',
+        autoMenuAll: '全部可用模型',
         autoMenuCurrent: '当前',
         autoMenuPoolMeta: '{n} 个模型',
         autoMenuForced: '强制自动',
@@ -60,6 +61,23 @@ window.__ModuleLoader__.load({
         poolTabHint: '{name}：已选 {n} 个',
         poolNewPlaceholder: '新池名称',
         poolCreate: '新建',
+        poolAllModels: '全部可用模型',
+        poolDelete: '删除',
+        poolDeleteHint: '删除当前模型池「{name}」',
+        poolDeleteReserved: '「全部可用模型」与 pet 是保留池，不能删除',
+        poolDeleteConfirm: '删除模型池「{name}」？池内已勾选的模型会一起删除，会话绑定也会解除。',
+        poolDeleted: '已删除模型池「{name}」',
+        poolDefaultHint: '不选任何池（跟随默认）= 全部可用模型；要限制自动切换的范围，就新建一个池。',
+        switchTitle: '功能开关',
+        switchSubtitle: '三个能力各自独立开关；关闭只影响本插件的行为，不改宿主的任何设置，也不需要重启。',
+        switchFailover: '自动换模型',
+        switchFailoverHint: '当前模型限流、额度耗尽、超时或调用失败时，自动切到池内下一个可用模型。',
+        switchContinue: '失败后自动续写',
+        switchContinueHint: '输出被上限截断，或这一轮因网络/上游故障中断时，自动补发一条「继续」。',
+        switchScan: '定时健康检测',
+        switchScanHint: '每 6 小时自动探测一次全部厂商的模型；关闭后只在手动点「一键检测」时探测。',
+        switchOn: '已开启',
+        switchOff: '已关闭',
         poolSearchPlaceholder: '搜索模型或厂商…',
         poolAllProviders: '全部厂商（{n}）',
         poolStatusUsable: '只看可用',
@@ -197,6 +215,7 @@ window.__ModuleLoader__.load({
         autoMenuPool: 'Model pool for this session',
         autoMenuFollow: 'Follow default',
         autoMenuDefault: 'default pool',
+        autoMenuAll: 'All available models',
         autoMenuCurrent: 'current',
         autoMenuPoolMeta: '{n} models',
         autoMenuForced: 'forced',
@@ -230,6 +249,25 @@ window.__ModuleLoader__.load({
         poolTabHint: '{name}: {n} selected',
         poolNewPlaceholder: 'New pool name',
         poolCreate: 'Create',
+        poolAllModels: 'All available models',
+        poolDelete: 'Delete',
+        poolDeleteHint: 'Delete the current pool “{name}”',
+        poolDeleteReserved: '“All available models” and pet are reserved pools and cannot be deleted',
+        poolDeleteConfirm: 'Delete the pool “{name}”? Its selection is removed and session bindings are released.',
+        poolDeleted: 'Pool “{name}” deleted',
+        poolDefaultHint:
+          'With no pool selected (follow default) the whole set of available models is used. Create a pool to narrow automatic switching.',
+        switchTitle: 'Feature switches',
+        switchSubtitle:
+          'Each capability can be turned on or off independently. Turning one off only changes this plugin; no host setting is written and no restart is needed.',
+        switchFailover: 'Automatic model switching',
+        switchFailoverHint: 'Rate limits, exhausted quota, timeouts and call failures move the turn to the next usable model in the pool.',
+        switchContinue: 'Continue after failure',
+        switchContinueHint: 'When output hits the token cap, or a turn is cut off by a network/upstream failure, a “continue” message is sent automatically.',
+        switchScan: 'Scheduled health checks',
+        switchScanHint: 'Probes every provider model every 6 hours. Off means probing only when you press “Test all”.',
+        switchOn: 'On',
+        switchOff: 'Off',
         poolSearchPlaceholder: 'Search model or provider…',
         poolAllProviders: 'All providers ({n})',
         poolStatusUsable: 'Usable only',
@@ -394,6 +432,17 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
 .mh-pool-tab-count { font-size:10px; color: var(--dsw-alias-label-tertiary); }
 .mh-pool-new { width:132px; flex:none; }
+.mh-pool-del { flex:none; }
+.mh-pool-del:disabled { opacity:.45; cursor:not-allowed; }
+.mh-switch-rows { display:flex; flex-direction:column; }
+.mh-switch-row { display:flex; align-items:center; gap:12px; padding:10px 14px;
+  border-top:1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.18)); }
+.mh-switch-row:first-child { border-top:none; }
+.mh-switch-copy { flex:1 1 auto; min-width:0; }
+.mh-switch-name { font-size:12px; color: var(--dsw-alias-label-primary); }
+.mh-switch-hint { font-size:11px; line-height:1.5; color: var(--dsw-alias-label-tertiary); margin-top:2px; }
+.mh-switch-row .mh-btn { flex:none; min-width:64px; }
+.mh-switch-row .mh-btn[data-on='0'] { color: var(--dsw-alias-label-tertiary); }
 .mh-pool-filters { display:flex; gap:8px; flex-wrap:wrap; align-items:center; padding:10px 14px;
   border-bottom:1px solid var(--dsw-alias-border-l1); }
 .mh-pool-search { flex:1 1 200px; min-width:140px; }
@@ -751,6 +800,7 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         // [@ 2026-10-28T23:58:00+08:00 | 外部应用区上移,一键检测下方,检测驱动自动入区 | 项目 | client.js#L427-L432]
         // 顺序按用户要求：紧接标题/一键检测，先看外部应用池，再看厂商清单。
         h(ModelPools, { key: 'model-pools', t }),
+        h(FeatureSwitches, { key: 'feature-switches', t }),
         h(BridgePanel, { key: 'bridge', t }),
         h(Consumers, { key: 'consumers', t }),
         h(
@@ -852,6 +902,91 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
     // 便捷性（用户明确要求）：几百个模型 / 几十个厂商时不能让人滚着找。
     // 因此这里是「搜索 + 厂商筛选 + 状态筛选 + 排序 + 批量勾选/取消」，
     // 批量操作只作用于**当前筛选结果**，所见即所得，不会误改看不见的模型。
+    function FeatureSwitches(props) {
+      const t = props.t ?? ((key) => key)
+      const [prefs, setPrefs] = useState(null)
+      const [busy, setBusy] = useState('')
+      const [error, setError] = useState('')
+
+      const load = useCallback(async () => {
+        try {
+          const out = await request('/prefs')
+          setPrefs(out?.prefs ?? null)
+          setError('')
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        }
+      }, [])
+
+      useEffect(() => {
+        load()
+      }, [load])
+
+      const flip = async (key, value) => {
+        setBusy(key)
+        try {
+          const out = await request('/prefs', { method: 'POST', body: JSON.stringify({ [key]: value }) })
+          setPrefs(out?.prefs ?? null)
+          setError('')
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const rows = [
+        { key: 'failover', name: t('switchFailover'), hint: t('switchFailoverHint') },
+        { key: 'autoContinue', name: t('switchContinue'), hint: t('switchContinueHint') },
+        { key: 'healthScan', name: t('switchScan'), hint: t('switchScanHint') },
+      ]
+
+      return h(
+        'div',
+        { className: 'mh-card', key: 'feature-switches' },
+        h(
+          'div',
+          { className: 'mh-card-head' },
+          h(
+            'div',
+            { style: { minWidth: 0, flex: '1 1 auto' } },
+            h('div', { className: 'mh-provider' }, t('switchTitle')),
+            h('div', { className: 'mh-pmeta' }, t('switchSubtitle')),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'mh-switch-rows' },
+          rows.map((row) => {
+            const on = prefs ? prefs[row.key] !== false : true
+            return h(
+              'div',
+              { className: 'mh-switch-row', key: row.key },
+              h(
+                'div',
+                { className: 'mh-switch-copy' },
+                h('div', { className: 'mh-switch-name' }, row.name),
+                h('div', { className: 'mh-switch-hint' }, row.hint),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'mh-btn',
+                  'aria-pressed': on ? 'true' : 'false',
+                  'data-on': on ? '1' : '0',
+                  disabled: !prefs || busy === row.key,
+                  onClick: () => flip(row.key, !on),
+                },
+                on ? t('switchOn') : t('switchOff'),
+              ),
+            )
+          }),
+        ),
+        error ? h('div', { className: 'mh-notice mh-error' }, t('loadFailed', { message: error })) : null,
+      )
+    }
+
     function ModelPools(props) {
       const t = props.t ?? ((key) => key)
       const [poolName, setPoolName] = useState('pet')
@@ -955,15 +1090,48 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         else save({ remove: keys, why: 'batch' })
       }
 
-      const createPool = () => {
+      const createPool = async () => {
         const name = newName.trim().toLowerCase()
         if (!/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,31}$/u.test(name)) {
           setError(t('poolBadName'))
           return
         }
-        setNewName('')
-        setPoolName(name)
-        setNotice(t('poolCreated', { name }))
+        // 立即落盘：只在本地切 tab 的话，空池没有保存入口，重启就消失。
+        setBusy(true)
+        try {
+          await request('/pools', { method: 'POST', body: JSON.stringify({ name }) })
+          setNewName('')
+          setPoolName(name)
+          setNotice(t('poolCreated', { name }))
+          setError('')
+          await loadList()
+          await load(name)
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const canDelete = Boolean(poolName) && poolName !== 'pet' && poolName !== 'session'
+
+      const deletePool = async () => {
+        if (!canDelete) return
+        const ask = typeof window !== 'undefined' ? window.confirm : undefined
+        if (typeof ask === 'function' && !ask(t('poolDeleteConfirm', { name: poolName }))) return
+        setBusy(true)
+        try {
+          await request('/pools', { method: 'POST', body: JSON.stringify({ name: poolName, delete: true }) })
+          const gone = poolName
+          setPoolName('pet')
+          setNotice(t('poolDeleted', { name: gone }))
+          setError('')
+          await loadList()
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        } finally {
+          setBusy(false)
+        }
       }
 
       const setFlag = (key, value) => save({ [key]: value })
@@ -991,29 +1159,31 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
             ),
           ),
         ),
-        // 池切换 + 新建
+        // 池切换 + 新建 + 删除
         h(
           'div',
           { className: 'mh-pool-tabs' },
-          (poolList.length > 0 ? poolList : [{ name: 'pet', count: 0 }, { name: 'session', count: 0 }]).map((item) =>
-            h(
-              'button',
-              {
-                type: 'button',
-                key: 'pool:' + item.name,
-                className: 'mh-pool-tab',
-                'aria-pressed': item.name === poolName ? 'true' : 'false',
-                title: t('poolTabHint', { name: item.name, n: item.count ?? 0 }),
-                onClick: () => {
-                  setPoolName(item.name)
-                  setLimit(200)
-                  setNotice('')
+          (poolList.length > 0 ? poolList : [{ name: 'pet', count: 0 }, { name: 'session', count: 0 }])
+            .filter((item) => item.name !== 'session')
+            .map((item) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  key: 'pool:' + item.name,
+                  className: 'mh-pool-tab',
+                  'aria-pressed': item.name === poolName ? 'true' : 'false',
+                  title: t('poolTabHint', { name: item.name, n: item.count ?? 0 }),
+                  onClick: () => {
+                    setPoolName(item.name)
+                    setLimit(200)
+                    setNotice('')
+                  },
                 },
-              },
-              item.name,
-              h('span', { className: 'mh-pool-tab-count' }, String(item.count ?? 0)),
+                item.name === 'session' ? t('poolAllModels') : item.name,
+                h('span', { className: 'mh-pool-tab-count' }, String(item.count ?? 0)),
+              ),
             ),
-          ),
           h('input', {
             className: 'mh-input mh-pool-new',
             placeholder: t('poolNewPlaceholder'),
@@ -1028,7 +1198,19 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
             { type: 'button', className: 'mh-btn', disabled: busy || !newName.trim(), onClick: createPool },
             t('poolCreate'),
           ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'mh-btn mh-pool-del',
+              disabled: busy || !canDelete,
+              title: canDelete ? t('poolDeleteHint', { name: poolName }) : t('poolDeleteReserved'),
+              onClick: deletePool,
+            },
+            t('poolDelete'),
+          ),
         ),
+        h('div', { className: 'mh-pmeta', style: { padding: '0 14px 10px' } }, t('poolDefaultHint')),
         // 搜索 / 厂商 / 状态 / 排序
         h(
           'div',
@@ -1978,9 +2160,9 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                   { className: 'mh-auto-item-meta' },
                   bound
                     ? resolvedPool || ''
-                    : resolvedPool && resolvedPool !== 'session'
+                    : resolvedPool
                       ? `${t('autoMenuDefault')} · ${resolvedPool}`
-                      : t('autoMenuDefault'),
+                      : t('autoMenuAll'),
                 ),
               ),
               (pools ?? [])
