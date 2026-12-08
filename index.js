@@ -15,7 +15,6 @@ import {
   restoreToPool,
   splitPoolKey,
   isPoolName,
-  PET_POOL,
   SESSION_POOL,
   RESERVED_POOLS,
 } from './lib/pools.js'
@@ -28,7 +27,7 @@ import {
 } from './lib/consumers.js'
 import { createForwarder, generateKey, maskKey, writeOpenAIResponse } from './lib/forwarder.js'
 
-const PLUGIN_VERSION = '0.3.1'
+const PLUGIN_VERSION = '0.3.2'
 const PROTOCOL_BASE = '/api/model-health/v1'
 
 // [@ 2026-11-07T14:05:00+08:00 | 探测流量必须逃出failover,否则健康结论记在别人头上 | 修复 | index.js#L8-L14 | 关联:failover.js#L1755]
@@ -260,13 +259,15 @@ export function apply(ctx, entryConfig = {}) {
   // speeds: 外部应用实测回写的耗时，key = "provider/model"。与 providers[].models 分开存，
   // 因为它是"跑过一轮真活"的证据，不是探测结论——两者混在一起会互相覆盖。
   let state = {
-    version: 2,
+    version: 3,
     lastRunAt: 0,
     providers: {},
     speeds: {},
-    // Named pools. `pet` is reserved for backward compatibility with the
-    // single-pool release; `session` is the default pool used for auto-switch.
+    // Named pools. `session` is the one built-in default (“all available models”);
+    // every other pool is user data.
     pools: normalizePools({}),
+    // 观察名单：确证失败、最近没测通的模型（只用于解释，不再从池里删模型）
+    watch: [],
     // sessionId -> pool name (explicit) and cwd-prefix rules (configurable).
     bindings: {},
     poolRules: [],
@@ -451,6 +452,10 @@ export function apply(ctx, entryConfig = {}) {
       } catch {
         // 首次运行或状态文件损坏：保持空状态
       }
+      // 0.3.2 migration: the legacy `pet` pool (and its pre-0.2 alias) is gone.
+      // It was a subset of “all available models”, so dropping it makes nothing
+      // unreachable. Mark the file dirty so the stale copy is removed from disk too.
+      const hadLegacyPet = Boolean(state.pet) || Boolean(state.pools?.pet)
       // Migrate legacy state (single `pet` pool, no `pools` table) in place.
       state.pools = normalizePools(state)
       if (!state.bindings || typeof state.bindings !== 'object' || Array.isArray(state.bindings)) state.bindings = {}
@@ -462,10 +467,12 @@ export function apply(ctx, entryConfig = {}) {
       // 接入方登记表：谁在用本插件（插件 / 应用 / 侧桥）。过期条目在加载时就清掉，
       // 免得 state.json 越攒越大。
       state.consumers = normalizeConsumers(state.consumers, { now: Date.now() })
-      // `pet` was the pre-0.2 single pool; keep the alias so older HTTP consumers
-      // that read state.json directly still find it, but never write two sources.
-      state.pet = state.pools[PET_POOL]
-      state.version = 2
+      // `pet` was the pre-0.2 single pool. It no longer exists (the default pool
+      // took over), so drop the stale copy instead of keeping two sources of truth.
+      delete state.pet
+      if (!Array.isArray(state.watch)) state.watch = []
+      state.version = 3
+      if (hadLegacyPet) void saveState().catch(() => {})
       // 修掉历史误判（必须在 visible/广播之前，否则这一轮仍按 error 隐藏）
       repairChannelPoisoning()
       // [@ 2026-10-23T22:30:00+08:00 | ensureLoaded不广播目录变更,选择器保留旧快照 | 修复 | index.js#L172-L182]
@@ -799,23 +806,21 @@ export function apply(ctx, entryConfig = {}) {
     return out
   }
 
-  // 运行时真正可用的池子：已选 ∩ 候选 ∩ 可调用。
-  // 候选口径已放宽到「健康通过」，但选中一个厂商目录里已经没有的模型，
-  // failover 的 pick() 不会选它（它只从目录里挑），所以这里仍要求 usable。
+  // 运行时真正可用的池子：默认池里「开着的 ∩ 可调用」。
   function petPool() {
-    const keys = new Set(petState().models)
-    return petCandidates().filter((item) => keys.has(item.key) && item.usable)
+    return petCandidates().filter((item) => item.usable !== false && modelEnabled(item.provider, item.model))
   }
 
   // 面板与外部应用共用的池快照：候选、已选、运行时可用、每个已选模型的三态。
-  // states 让面板能说清「这个模型为什么现在不能用（限流/超时/已失效）」，而不是只给一个灰点。
+  // `selected` 现在是「默认池里开着的模型」= 全部可用模型（除非用户逐个关掉）。
   function petSnapshot() {
-    const selected = petState().models.slice()
+    const rows = petCandidates()
+    const selected = rows.filter((item) => modelEnabled(item.provider, item.model)).map((item) => item.key)
     const states = {}
     for (const key of selected) {
-      const cut = key.indexOf('/')
-      if (cut <= 0) continue
-      const health = state.providers?.[key.slice(0, cut)]?.models?.[key.slice(cut + 1)]
+      const parts = splitPoolKey(key)
+      if (!parts) continue
+      const health = state.providers?.[parts.providerId]?.models?.[parts.modelId]
       states[key] = {
         status: petStatusOf(health),
         message: String(health?.message ?? '').slice(0, 120),
@@ -823,11 +828,13 @@ export function apply(ctx, entryConfig = {}) {
       }
     }
     return {
-      candidates: petCandidates(),
+      candidates: rows,
       selected,
       available: petPool().map((item) => item.key),
       states,
       watching: petWatchList().map((item) => item.key),
+      // 保留字段：旧客户端只看这几个，形状不变就不会断
+      pool: null,
     }
   }
 
@@ -848,10 +855,64 @@ export function apply(ctx, entryConfig = {}) {
     })
   }
 
+  // The default pool is "every available model", so its editor is not a
+  // membership list — it is the list of models with a per-model on/off switch.
+  // Rows therefore include the models the user already turned off (otherwise
+  // turning one off would delete the only place it could be turned back on),
+  // and `enabled` is what the switch shows.
+  function defaultPoolCandidates() {
+    const index = rankIndex()
+    const rows = poolCandidates().map((item) => ({ ...item, enabled: true, reason: item.reason ?? '' }))
+    const seen = new Set(rows.map((item) => item.key))
+    for (const provider of ctx.llm.listProviders()) {
+      const record = state.providers?.[provider.id]
+      for (const modelId of record?.disabled ?? []) {
+        const key = petKey(provider.id, modelId)
+        if (seen.has(key)) continue
+        const health = record.models?.[modelId]
+        const rank = index.get(key)
+        rows.push({
+          key,
+          provider: provider.id,
+          model: modelId,
+          latencyMs: health?.latencyMs ?? 0,
+          checkedAt: health?.checkedAt ?? 0,
+          // 关掉不等于坏掉：健康仍是 ok，只是用户不让它参与。
+          // 这里如实报可用性，否则「可用」筛选会把关掉的模型藏起来，用户再也打不开。
+          usable: health?.state === 'ok',
+          enabled: false,
+          reason: 'off',
+          tier: rank?.tier ?? 'unknown',
+          rank: rank?.rank ?? 0,
+          score: rank?.score ?? null,
+        })
+        seen.add(key)
+      }
+    }
+    return rows
+  }
+
+  function poolList() {
+    // The default pool has no membership list of its own: its size is the number
+    // of models that are currently switched on. Reporting 0 there made the tab
+    // look broken ("全部可用模型 0").
+    const enabled = defaultPoolCandidates().filter((item) => item.enabled !== false).length
+    return Object.values(pools()).map((pool) => {
+      const view = poolView(pool, { healthOf: (p, m) => state.providers?.[p]?.models?.[m], rankOf })
+      view.default = pool.name === SESSION_POOL
+      view.reserved = RESERVED_POOLS.includes(pool.name)
+      if (view.default) view.count = enabled
+      return view
+    })
+  }
+
   function poolSnapshot(name) {
     const pool = poolOf(name)
-    const candidates = poolCandidates()
-    const selected = pool.models.slice()
+    const isDefault = pool.name === SESSION_POOL
+    const candidates = isDefault ? defaultPoolCandidates() : poolCandidates()
+    const selected = isDefault
+      ? candidates.filter((item) => item.enabled !== false).map((item) => item.key)
+      : pool.models.slice()
     const states = {}
     for (const key of selected) {
       const parts = splitPoolKey(key)
@@ -867,6 +928,7 @@ export function apply(ctx, entryConfig = {}) {
     return {
       name: pool.name,
       label: pool.label,
+      default: isDefault,
       selected,
       states,
       candidates,
@@ -907,18 +969,43 @@ export function apply(ctx, entryConfig = {}) {
     state.pools ??= normalizePools(state)
     return state.pools
   }
+  /**
+   * Read-only lookup. A missing pool yields a transient empty pool instead of
+   * inserting one: auto-creating on read is how a typo in a query string used to
+   * create junk (and how a deleted pool came back after a restart).
+   */
   function poolOf(name) {
+    return pools()[name] ?? normalizePool(name, {})
+  }
+  /** Write path: create on demand. */
+  function ensurePool(name) {
     const table = pools()
     table[name] ??= normalizePool(name, {})
     return table[name]
   }
-  function petState() {
-    // `pet` is a reserved pool name kept for backward compatibility.
-    state.pet = poolOf(PET_POOL)
-    return state.pet
+  /**
+   * Delete a pool.
+   *
+   * `session` is the default anchor ("all available models"), so it is the only
+   * pool that cannot be deleted. Every other name is ordinary user data.
+   */
+  async function deletePoolByName(name) {
+    if (RESERVED_POOLS.includes(name)) return { ok: false, error: 'reserved pool cannot be deleted' }
+    const existed = Boolean(pools()[name])
+    delete pools()[name]
+    for (const [sessionId, target] of Object.entries(state.bindings ?? {})) {
+      if (target === name) delete state.bindings[sessionId]
+    }
+    await saveState()
+    ctx.emit?.('model-health/pool', { name, deleted: true })
+    return { ok: true, deleted: name, existed, pools: Object.keys(pools()) }
   }
-  function poolKeysOf(name) {
-    return poolOf(name).models.slice()
+  // ---- 默认池（= 全部可用模型）作为外部应用池的别名 ----
+  // 0.3.2 起不再有单独的 `pet` 池：外部应用（桌宠、自动化面板…）读的就是默认池，
+  // 也就是「所有检测通过且没被用户关掉的模型」。旧端点保留，响应字段不变，
+  // 这样已经接好的外部程序不用改一行代码。
+  function modelEnabled(providerId, modelId) {
+    return !(state.providers?.[providerId]?.disabled ?? []).includes(modelId)
   }
 
   // ---- workspace -> pool binding (generic) ----
@@ -1111,53 +1198,47 @@ export function apply(ctx, entryConfig = {}) {
   }
 
 
+  // 观察名单：运行时/探测确证失败的模型。默认池是「全部可用模型」，不需要
+  // 把失败的模型从名单里删掉（健康记录本身已经让它不可见），所以这里只留一份
+  // 诊断记录，供面板解释「它为什么现在不在可用列表里」。
   function petWatchList() {
-    const list = Array.isArray(petState().removed) ? petState().removed : []
+    const list = Array.isArray(state.watch) ? state.watch : []
     const now = Date.now()
     const fresh = list.filter((item) => item?.key && now - Number(item.at ?? 0) < PET_WATCH_TTL_MS)
-    if (fresh.length !== list.length) petState().removed = fresh
+    if (fresh.length !== list.length) state.watch = fresh
     return fresh
   }
 
   function watchPetModel(key, why) {
     const list = petWatchList().filter((item) => item.key !== key)
     list.push({ key, at: Date.now(), why: String(why ?? '').slice(0, 60) })
-    petState().removed = list.slice(-PET_WATCH_MAX)
+    state.watch = list.slice(-PET_WATCH_MAX)
   }
 
-  // 把模型移出「已选名单」，不看它在外部应用池里是打开还是关闭。
-  // 只给「确证不可用」（error/invalid）用；限流/超时走 cooling，名单不动。
+  // 兼容旧调用点：默认池没有「已选名单」，失败不再从池里删模型。
+  // 返回被记入观察名单的数量，调用方用它判断是否需要广播。
   function removeFromPetPool(keys, why) {
-    const drop = new Set(keys)
-    const pet = petState()
-    const before = [...pet.models]
-    const after = before.filter((key) => !drop.has(key))
-    if (after.length === before.length) return 0
-    pet.models = after
-    pet.updatedAt = Date.now()
-    for (const key of drop) watchPetModel(key, why)
-    ctx.logger?.info?.(
-      'model-health: 池移出 ' + (before.length - after.length) + ' 个（' + why + '）：' +
-        before.filter((key) => drop.has(key)).join(', '),
-    )
-    return before.length - after.length
+    let watched = 0
+    for (const key of new Set(keys)) {
+      if (typeof key !== 'string' || !splitPoolKey(key)) continue
+      watchPetModel(key, why)
+      watched += 1
+    }
+    if (watched > 0) {
+      ctx.logger?.info?.('model-health: 记入观察名单 ' + watched + ' 个（' + why + '）')
+    }
+    return watched
   }
 
-  // 自动回池：观察名单里恢复 ok 的，加回已选名单。
-  // 只处理「因探测判失效而自动移出」的模型；用户手动删掉的不进观察名单，不会被自作主张加回来。
+  // 恢复 ok 的模型从观察名单里移除；它本来就在「全部可用模型」里，不需要加回任何名单。
   function restoreFromWatch(keys) {
     const set = new Set(keys)
     if (set.size === 0) return []
     const list = petWatchList()
     const back = list.filter((item) => set.has(item.key)).map((item) => item.key)
     if (back.length === 0) return []
-    const pet = petState()
-    const models = [...pet.models]
-    for (const key of back) if (!models.includes(key)) models.push(key)
-    pet.models = models
-    pet.updatedAt = Date.now()
-    pet.removed = list.filter((item) => !set.has(item.key))
-    ctx.logger?.info?.('model-health: 池自动回池（健康已恢复）：' + back.join(', '))
+    state.watch = list.filter((item) => !set.has(item.key))
+    ctx.logger?.info?.('model-health: 观察名单中已恢复：' + back.join(', '))
     return back
   }
 
@@ -1177,11 +1258,12 @@ export function apply(ctx, entryConfig = {}) {
   let poolProbeAt = 0
   let watchProbeAt = 0
 
-  async function probePetPool(reason) {
+  async function probePetPool(reason, keys) {
     if (poolProbeRunning) return { skipped: 'pool-probe-running' }
     // 全量探测正在跑就让它出结论，别两条链路同时改同一张健康表
     if (running) return { skipped: 'full-probe-running' }
-    const picked = petState().models.slice()
+    // 默认池没有成员名单：只有「刚刚被打开/写入的模型」和观察名单需要即时复测。
+    const picked = (Array.isArray(keys) ? keys : []).filter((key) => typeof key === 'string' && splitPoolKey(key))
     const watch = petWatchList().map((item) => item.key)
     if (picked.length === 0 && watch.length === 0) return { skipped: 'empty' }
     const now = Date.now()
@@ -1913,7 +1995,14 @@ export function apply(ctx, entryConfig = {}) {
       // 轻探测（ping/1token）已经覆盖了全量目录，用来筛"死的"够用。
       // 但真正要给外部应用用的是用户勾选的那几个，它们必须再过一个"能干活"的验证——
       // 否则就会出现 2026-11-04 那种局面：勾选的三个 ping 都 1.5~2.1 秒通，实际请求全超时。
-      const petPicked = petState().models.slice()
+      // 深度探测（长上下文 + 32 token）成本高：默认池是「全部可用模型」，
+      // 全量跑一遍要几十分钟，所以每个厂商只挑排名靠前的若干个验一次。
+      const DEEP_PER_PROVIDER = 8
+      const petPicked = poolCandidates()
+        .filter((item) => item.provider === provider.id && item.usable !== false)
+        .sort((a, b) => (b.rank ?? 0) - (a.rank ?? 0) || (a.latencyMs || 1e9) - (b.latencyMs || 1e9))
+        .slice(0, DEEP_PER_PROVIDER)
+        .map((item) => item.key)
       for (const rawKey of petPicked) {
         const key = String(rawKey ?? '')
         const at2 = key.indexOf('/')
@@ -2114,7 +2203,7 @@ export function apply(ctx, entryConfig = {}) {
       lastRunAt: state.lastRunAt,
       // 外部应用只在这几个模型里自动切换；available 是其中当前仍然可用的
       pet: {
-        selected: petState().models.slice(),
+        selected: petCandidates().filter((item) => modelEnabled(item.provider, item.model)).map((item) => item.key),
         available: petPool().map((item) => item.key),
         candidateCount: petCandidates().length,
       },
@@ -2264,10 +2353,32 @@ export function apply(ctx, entryConfig = {}) {
         path: `${API_BASE}/toggle`,
         handler: guard(async (req, res) => {
           const body = (await readJson(req)) ?? {}
+          await ensureLoaded()
+          // 批量：默认池（全部可用模型）里一次勾掉/恢复多个模型，
+          // 每行单独发一次请求会让面板在几百个模型上来回抖。
+          if (Array.isArray(body.keys)) {
+            if (typeof body.enabled !== 'boolean') return json(res, 400, { error: 'enabled is required' })
+            const applied = []
+            for (const raw of body.keys) {
+              const parts = splitPoolKey(String(raw))
+              if (!parts) continue
+              const p = providerState(parts.providerId)
+              const at = p.disabled.indexOf(parts.modelId)
+              if (body.enabled && at >= 0) p.disabled.splice(at, 1)
+              if (!body.enabled && at < 0) p.disabled.push(parts.modelId)
+              if (!p.manual.includes(parts.modelId)) p.manual.push(parts.modelId)
+              applied.push(String(raw))
+            }
+            await saveState()
+            invalidatePickerCache()
+            notifyCatalogChanged()
+            // 刚打开的模型立刻验一次：别让用户等下一轮全量检测才发现它其实连不上。
+            if (body.enabled) void probePetPool('pool-change', applied).catch(() => {})
+            return json(res, 200, { ok: true, applied: applied.length, enabled: body.enabled })
+          }
           if (typeof body.providerId !== 'string' || typeof body.modelId !== 'string' || typeof body.enabled !== 'boolean') {
             return json(res, 400, { error: 'providerId, modelId and enabled are required' })
           }
-          await ensureLoaded()
           const p = providerState(body.providerId)
           const at = p.disabled.indexOf(body.modelId)
           if (body.enabled && at >= 0) p.disabled.splice(at, 1)
@@ -2277,6 +2388,7 @@ export function apply(ctx, entryConfig = {}) {
           await saveState()
           invalidatePickerCache()
           notifyCatalogChanged()
+          if (body.enabled) void probePetPool('pool-change', [body.providerId + '/' + body.modelId]).catch(() => {})
           json(res, 200, await publicState())
         }),
       })
@@ -2298,33 +2410,18 @@ export function apply(ctx, entryConfig = {}) {
           if (!Array.isArray(body.models) || body.models.some((key) => typeof key !== 'string')) {
             return json(res, 400, { error: 'models must be an array of "provider/model"' })
           }
-          const candidates = new Set(petCandidates().map((item) => item.key))
-          const previous = new Set(petState().models)
-          const next = []
-          const rejected = []
-          for (const key of body.models) {
-            if (next.includes(key)) continue
-            const cut = key.indexOf('/')
-            const health = cut > 0 ? state.providers?.[key.slice(0, cut)]?.models?.[key.slice(cut + 1)] : undefined
-            const status = petStatusOf(health)
-            // 三种情况允许进池：当前可用（候选）、本来就选过、以及「冷却中」（限流/超时）。
-            // 冷却中的模型只是暂时不可用，限流一过就恢复；不允许勾选等于逼用户等它变好再来一次。
-            // 只有确证失效（error/invalid）和从没测过的才拒。
-            if (candidates.has(key) || previous.has(key) || status === 'cooling') next.push(key)
-            else rejected.push(key)
-          }
-          if (rejected.length > 0) {
-            return json(res, 400, {
-              error: 'model not healthy, run a probe first: ' + rejected.join(', '),
-              rejected,
-            })
-          }
-          // 保留观察名单（removed）：只改已选名单，别把观察状态一并清掉
-          Object.assign(petState(), { models: next, updatedAt: Date.now() })
-          await saveState()
-          // 方案 3 第二条触发：池子变了就立刻验一遍新进来/留下来的模型，避免刚勾上就是个坏的
-          void probePetPool('pool-change').catch(() => {})
-          json(res, 200, petSnapshot())
+          // 0.3.2：外部应用改用默认池（= 全部可用模型），这里不再保存「选中名单」。
+          // 明确回 applied:false，而不是假装写成功 —— 静默吞掉写入会让调用方以为还管着池子。
+          ctx.logger?.warn?.(
+            'model-health: /pet 写入已废弃（外部应用现在使用默认池，模型开关请用 /toggle），本次未应用',
+          )
+          return json(res, 200, {
+            ok: true,
+            deprecated: true,
+            applied: false,
+            message: 'the pet pool is gone: external apps use the default pool (all enabled models); use /toggle to switch a model off',
+            ...petSnapshot(),
+          })
         }),
       })
 
@@ -2346,17 +2443,27 @@ export function apply(ctx, entryConfig = {}) {
               name = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('name') ?? ''
             } catch {}
             if (!name) {
-              const list = Object.values(pools()).map((pool) => ({
-                name: pool.name,
-                label: pool.label,
-                count: pool.models.length,
-                autoMode: pool.autoMode === true,
-                enforce: pool.enforce === true,
-                restrictWhenEmpty: pool.restrictWhenEmpty === true,
-                tierLock: pool.tierLock ?? 'prefer',
-                reserved: RESERVED_POOLS.includes(pool.name),
-                updatedAt: pool.updatedAt,
-              }))
+              let enabledCount = -1
+              const list = Object.values(pools()).map((pool) => {
+                const isDefault = pool.name === SESSION_POOL
+                if (isDefault && enabledCount < 0) {
+                  enabledCount = defaultPoolCandidates().filter((item) => item.enabled !== false).length
+                }
+                return {
+                  name: pool.name,
+                  label: pool.label,
+                  // 默认池没有成员名单，它的「个头」就是当前打开的模型数；
+                  // 报 0 会让标签页看起来像坏了。
+                  count: isDefault ? enabledCount : pool.models.length,
+                  default: isDefault,
+                  autoMode: pool.autoMode === true,
+                  enforce: pool.enforce === true,
+                  restrictWhenEmpty: pool.restrictWhenEmpty === true,
+                  tierLock: pool.tierLock ?? 'prefer',
+                  reserved: RESERVED_POOLS.includes(pool.name),
+                  updatedAt: pool.updatedAt,
+                }
+              })
               return json(res, 200, {
                 ok: true,
                 pools: list,
@@ -2374,17 +2481,18 @@ export function apply(ctx, entryConfig = {}) {
           const name = typeof body.name === 'string' ? body.name : ''
           if (!isPoolName(name)) return json(res, 400, { error: 'invalid pool name' })
           if (body.delete === true) {
-            if (RESERVED_POOLS.includes(name)) return json(res, 400, { error: 'reserved pool cannot be deleted' })
-            delete pools()[name]
-            for (const [sessionId, target] of Object.entries(state.bindings ?? {})) {
-              if (target === name) delete state.bindings[sessionId]
-            }
-            await saveState()
-            ctx.emit?.('model-health/pool', { name, deleted: true })
-            return json(res, 200, { ok: true, deleted: name, pools: Object.keys(pools()) })
+            const outcome = await deletePoolByName(name)
+            if (!outcome.ok) return json(res, 400, outcome)
+            return json(res, 200, outcome)
           }
 
-          const pool = poolOf(name)
+          const pool = ensurePool(name)
+          // 默认池 = 全部可用模型，没有成员名单可写；要排除模型就把它关掉（/toggle）。
+          if (pool.name === SESSION_POOL && (Array.isArray(body.models) || Array.isArray(body.add) || Array.isArray(body.remove))) {
+            return json(res, 400, {
+              error: 'the default pool has no membership list; switch a model off with /toggle instead',
+            })
+          }
           const changed = []
           if (Array.isArray(body.models)) {
             const next = []
@@ -2429,6 +2537,8 @@ export function apply(ctx, entryConfig = {}) {
           pool.updatedAt = Date.now()
           await saveState()
           ctx.emit?.('model-health/pool', { name, changed })
+          // 新进池的模型立刻验一次，避免刚勾上就是个坏的（默认池不走这里）
+          if (pool.name !== SESSION_POOL) void probePetPool('pool-change', pool.models).catch(() => {})
           return json(res, 200, poolSnapshot(name))
         }),
       })
@@ -2530,8 +2640,8 @@ export function apply(ctx, entryConfig = {}) {
           const autoMode = resolved.autoMode === true
           json(res, 200, {
             ok: true,
-            // 兼容字段：旧的外部应用客户端只看 `pet`
-            pet: pool === PET_POOL,
+            // 兼容字段：旧的外部应用客户端只看 `pet`（= 由默认池接管）
+            pet: rawPool === SESSION_POOL,
             pool,
             matchedBy: resolved.matchedBy,
             enforce,
@@ -3690,7 +3800,7 @@ export function apply(ctx, entryConfig = {}) {
                 })()
               : null,
             autoContinue: autoContinue?.status?.() ?? null,
-            pools: Object.values(pools()).map((pool) => ({ name: pool.name, count: pool.models.length })),
+            pools: poolList(),
             bridge: { enabled: settings.bridge?.enabled !== false },
             consumers: consumersView().summary,
           })
@@ -3745,28 +3855,26 @@ export function apply(ctx, entryConfig = {}) {
         if (action === 'pools') {
           if (method === 'GET') {
             const name = url.searchParams.get('name') ?? ''
-            if (!name) return json(res, 200, { ok: true, pools: Object.values(pools()).map((pool) => poolView(pool, { healthOf: (p, m) => state.providers?.[p]?.models?.[m], rankOf })) })
-            return json(res, 200, { ok: true, ...poolView(poolOf(name), { healthOf: (p, m) => state.providers?.[p]?.models?.[m], rankOf }) })
+            if (!name) return json(res, 200, { ok: true, pools: poolList() })
+            if (!isPoolName(name)) return json(res, 400, { ok: false, error: 'invalid pool name' })
+            return json(res, 200, { ok: true, ...poolSnapshot(name) })
           }
           const body = (await readJson(req)) ?? {}
           const name = String(body.name ?? '')
           if (!isPoolName(name)) return json(res, 400, { ok: false, error: 'invalid pool name' })
           // 删除必须和新建对称：用户要求「可新建可删除」。
-          // 保留池（pet/session）不允许删 —— 它们是运行时的语义锚点，不是用户数据。
+          // 默认池 session 是语义锚点（= 全部可用模型），只有它不能删。
           if (body.delete === true) {
-            if (RESERVED_POOLS.includes(name)) {
-              return json(res, 400, { ok: false, error: 'reserved pool cannot be deleted', name })
-            }
-            const existed = Boolean(pools()[name])
-            delete pools()[name]
-            for (const [sessionId, target] of Object.entries(state.bindings ?? {})) {
-              if (target === name) delete state.bindings[sessionId]
-            }
-            await saveState()
-            ctx.emit?.('model-health/pool', { name, deleted: true })
-            return json(res, 200, { ok: true, deleted: name, existed, pools: Object.keys(pools()) })
+            const outcome = await deletePoolByName(name)
+            return json(res, outcome.ok ? 200 : 400, outcome)
           }
-          const pool = poolOf(name)
+          const pool = ensurePool(name)
+          if (pool.name === SESSION_POOL && (Array.isArray(body.models) || Array.isArray(body.add) || Array.isArray(body.remove))) {
+            return json(res, 400, {
+              ok: false,
+              error: 'the default pool has no membership list; switch a model off with /toggle instead',
+            })
+          }
           if (Array.isArray(body.models)) {
             pool.models = body.models.filter((key) => typeof key === 'string' && splitPoolKey(key))
           }
@@ -3867,21 +3975,19 @@ export function apply(ctx, entryConfig = {}) {
           if (Object.keys(patch).length === 0) return { ok: false, error: 'nothing to update', prefs: prefsOf() }
           return { ok: true, prefs: applyPrefs(patch, { persist: true }) }
         },
-        pools: () => ({ ok: true, pools: Object.values(pools()).map((pool) => poolView(pool, { healthOf: (p, m) => state.providers?.[p]?.models?.[m], rankOf })) }),
+        pools: () => ({ ok: true, pools: poolList() }),
         setPool: async (input = {}) => {
           const name = String(input.name ?? '')
           if (!isPoolName(name)) return { ok: false, error: 'invalid pool name' }
           if (input.delete === true) {
-            if (RESERVED_POOLS.includes(name)) return { ok: false, error: 'reserved pool cannot be deleted' }
-            delete pools()[name]
-            for (const [sessionId, target] of Object.entries(state.bindings ?? {})) {
-              if (target === name) delete state.bindings[sessionId]
-            }
-            await saveState()
-            ctx.emit?.('model-health/pool', { name, deleted: true })
-            return { ok: true, deleted: name, pools: Object.keys(pools()) }
+            const outcome = await deletePoolByName(name)
+            if (!outcome.ok) return outcome
+            return { ok: true, deleted: outcome.deleted, pools: outcome.pools }
           }
-          const pool = poolOf(name)
+          const pool = ensurePool(name)
+          if (pool.name === SESSION_POOL && (Array.isArray(input.models) || Array.isArray(input.add) || Array.isArray(input.remove))) {
+            return { ok: false, error: 'the default pool has no membership list; switch a model off with toggle instead' }
+          }
           if (Array.isArray(input.models)) pool.models = input.models.filter((key) => typeof key === 'string' && splitPoolKey(key))
           if (Array.isArray(input.add)) restoreToPool(pool, input.add)
           if (Array.isArray(input.remove)) removeFromPool(pool, input.remove, input.why ?? 'api')

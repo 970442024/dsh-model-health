@@ -208,12 +208,31 @@ test('every feature can be switched off and back on at runtime', () => {
 test('the default pool means every available model', () => {
   const index = code('index.js')
   const client = code('client.js')
-  // 用户 2026-12-08：「默认池是全部可用模型，其它由用户自定义模型池」。
+  // 用户 2026-12-08：「外部用默认池即可，列表里保留一个默认池，默认池里自动全部开启，
+  // 用户可单独关闭某个模型」。
   // 保留池 session 只是内部名字，对外一律回报 null，UI 显示成「全部可用模型」。
   assert.ok(index.includes('name === SESSION_POOL ? null : name'), 'switch-status must hide the internal default pool name')
   assert.ok(index.includes('rawPool === SESSION_POOL ? null : rawPool'), 'pet-scope must do the same')
-  assert.ok(client.includes("autoMenuAll"), 'the Auto menu must say “all available models” instead of a pool name')
-  assert.ok(client.includes(".filter((item) => item.name !== 'session')"), 'the editor must not offer the unrestricted default as a pool')
+  assert.ok(client.includes('autoMenuAll'), 'the Auto menu must say “all available models” instead of a pool name')
+  // 默认池必须出现在池列表里，而且不能删。
+  assert.ok(client.includes('setPoolName(\'session\')'), 'the editor must open on the default pool')
+  assert.ok(!client.includes("item.name !== 'session'"), 'the default pool must be listed, not filtered out')
+  assert.ok(client.includes('isDefaultPool'), 'the editor must render the default pool with per-model switches')
+  assert.ok(index.includes('defaultPoolCandidates'), 'the default pool needs its own candidate list (on/off per model)')
+  // 单个模型关闭 = 厂商清单里的那个开关（/toggle），并且支持批量。
+  assert.ok(index.includes('Array.isArray(body.keys)'), '/toggle must accept a batch of keys')
+  assert.ok(client.includes("request('/toggle'"), 'the default pool switches must call the model switch endpoint')
+  assert.ok(index.includes("error: 'the default pool has no membership list"), 'the default pool must reject membership writes')
+})
+
+test('the pet pool is gone; the legacy endpoint still answers', () => {
+  const index = code('index.js')
+  const pools = code('lib/pools.js')
+  // 用户 2026-12-08：「不用单独的 pet 池」。加载时丢弃，接口保留但明确回报未生效。
+  assert.ok(pools.includes('if (name === PET_POOL) continue'), 'loading must drop the legacy pet pool')
+  assert.ok(!pools.includes('if (!pools[PET_POOL]) pools[PET_POOL] = normalizePool'), 'loading must not recreate pet')
+  assert.ok(index.includes("deprecated: true"), '/pet writes must say they were not applied')
+  assert.ok(index.includes('applied: false'), '/pet writes must not pretend to succeed')
 })
 
 test('no shipped source contains an absolute drive path or credential literal', () => {

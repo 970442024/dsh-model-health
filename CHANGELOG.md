@@ -4,6 +4,28 @@ All notable changes to this project are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] — 2026-12-08
+
+One pool instead of two: the default pool *is* “all available models”, and the legacy
+`pet` pool is gone.
+
+### Changed
+
+- **The default pool is now the only built-in pool.** It is listed first in the editor,
+  opens by default, and has no membership list: every available model is switched on and
+  each row has an on/off switch. Turning a model off uses the existing model switch
+  (`POST /toggle`), which keeps it out of the picker *and* out of automatic switching.
+  The switch accepts `{ keys: [...] }` so a filtered batch is one request, not hundreds.
+- **`pet` is removed.** `state.pools.pet` is dropped on load (it was a subset of “all
+  available models”, so nothing becomes unreachable), and it is no longer recreated.
+  `GET /pet` keeps its response shape and now reports the default pool.
+- **Every pool starts as a preference pool.** `autoMode` / `enforce` / `restrictWhenEmpty`
+  default to `false` for all pools, including the default one. Turning a pool into a
+  dedicated one is an explicit choice, never inferred from its name.
+- Health failures no longer delete models from a pool. Availability already follows the
+  health record; failures are recorded in `state.watch` for the panel's explanation and
+  cleared automatically when the model recovers.
+
 ## [0.3.1] — 2026-12-08
 
 Two things the panel was missing: pools you can throw away, and capabilities you can turn off.

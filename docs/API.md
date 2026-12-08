@@ -219,13 +219,20 @@ cordis 的 `get` 会按 strict 语义返回 `undefined`，那一刻做判断会�
   "enforce": true,            // 拦截池外模型
   "tierLock": "prefer",
   "restrictWhenEmpty": true,  // 空池 = 空集，绝不回退全量目录
-  "delete": true              // 删除该池（保留池 pet / session 会被拒绝）
+  "delete": true              // 删除该池（默认池 session 会被拒绝）
 }
 ```
 
-**默认池 = 全部可用模型。** 内部保留池 `session` 不对用户暴露：
-`GET /pools` 的 `defaultPool` 仍是它，但 `switch-status` / `pet-scope` 会把它的名字
-报告成 `null`。想限制自动切换范围，就新建一个池并把会话绑上去。
+**默认池 = 全部可用模型。** 它是列表里的第一个池，也是唯一内置的池：
+
+- 没有成员名单，打开时全部可用模型都是开启状态；
+- 单个模型的开/关走 `POST /toggle`（`{ providerId, modelId, enabled }`，
+  或批量 `{ keys: ["p/m", ...], enabled }`），关掉后既不在选择器里，也不参与自动切换；
+- 对它提交 `models` / `add` / `remove` 会返回 400（没有成员名单可写）。
+
+其它池全部由用户自建。旧的 `pet` 池已移除：`GET /pools` 不再返回它，
+`POST /pools { name: "pet" }` 会按普通新池创建。`GET /pet` 保留，返回默认池的
+候选/可用/状态，`POST /pet` 回报 `deprecated: true, applied: false`。
 
 ### 3.9 `POST /bind`
 
@@ -264,7 +271,7 @@ cordis 的 `get` 会按 strict 语义返回 `undefined`，那一刻做判断会�
   "kind": "app",           // plugin | agent | app | service | unknown
   "channel": "bridge",     // in-process | http | bridge
   "label": "Honcho 记忆服务",
-  "pool": "pet",
+  "pool": null,            // 可选：该接入方消费的池名（默认池＝null）
   "calls": 128,
   "firstSeenAt": 1796670000000,
   "lastSeenAt": 1796673600000,

@@ -21,7 +21,9 @@ test('pool names are validated, reserved names included', () => {
   assert.equal(isPoolName('-bad'), false)
   assert.equal(isPoolName('has space'), false)
   assert.equal(isPoolName('x'.repeat(33)), false)
-  assert.deepEqual(RESERVED_POOLS, [PET_POOL, SESSION_POOL])
+  // `pet` is an ordinary name again; only the default anchor is reserved.
+  assert.deepEqual(RESERVED_POOLS, [SESSION_POOL])
+  assert.equal(RESERVED_POOLS.includes(PET_POOL), false)
 })
 
 test('pool names accept any language, because the name is user-facing', () => {
@@ -59,11 +61,12 @@ test('normalizePool dedupes, trims and drops junk keys', () => {
   assert.equal(pool.tierLock, 'prefer')
 })
 
-test('the reserved pet pool defaults to a hard, auto-managed pool', () => {
-  const pet = normalizePool(PET_POOL, {})
-  assert.equal(pet.autoMode, true)
-  assert.equal(pet.restrictWhenEmpty, true)
-  assert.equal(pet.enforce, true)
+test('every pool starts as a preference pool, never as a hidden restriction', () => {
+  const fresh = normalizePool('x', {})
+  assert.equal(fresh.autoMode, false)
+  assert.equal(fresh.restrictWhenEmpty, false)
+  assert.equal(fresh.enforce, false)
+  assert.equal(fresh.tierLock, 'prefer')
 })
 
 test('unknown fields are preserved for forward compatibility', () => {
@@ -71,9 +74,11 @@ test('unknown fields are preserved for forward compatibility', () => {
   assert.deepEqual(pool.futureField, { a: 1 })
 })
 
-test('normalizePools migrates the legacy single pool and always provides reserved pools', () => {
-  const table = normalizePools({ pet: { models: ['p/a'] } })
-  assert.deepEqual(table[PET_POOL].models, ['p/a'])
+test('normalizePools drops the legacy pet pool and always provides the default anchor', () => {
+  // 用户 2026-12-08：不再有单独的 pet 池，加载时丢弃它的历史数据。
+  const table = normalizePools({ pools: { pet: { models: ['p/a'] }, proj: { models: ['p/b'] } } })
+  assert.equal(table[PET_POOL], undefined)
+  assert.deepEqual(table.proj.models, ['p/b'])
   assert.ok(table[SESSION_POOL])
   // invalid names are dropped rather than crashing
   assert.equal(normalizePools({ pools: { 'Bad Name': {} } })['Bad Name'], undefined)
@@ -165,8 +170,8 @@ test('resolvePool: an empty preference pool does not restrict', () => {
   assert.equal(out.restricted, false)
 })
 
-test('resolvePool: workspace bindings and legacy petWorkspace both resolve', () => {
-  const pools = normalizePools({ pools: { proj: { models: ['p/a'] }, pet: { models: ['p/b'] } } })
+test('resolvePool: workspace bindings resolve to their pool', () => {
+  const pools = normalizePools({ pools: { proj: { models: ['p/a'] } } })
   const byBinding = resolvePool({
     pools,
     workspacePools: [{ pool: 'proj', cwd: '/proj' }],
@@ -174,9 +179,6 @@ test('resolvePool: workspace bindings and legacy petWorkspace both resolve', () 
   })
   assert.equal(byBinding.name, 'proj')
   assert.equal(byBinding.matchedBy, 'workspace')
-
-  const byPet = resolvePool({ pools, petWorkspace: '/pet', cwd: '\\pet' })
-  assert.equal(byPet.name, 'pet')
 })
 
 test('resolvePool: default pool applies when nothing else matches', () => {

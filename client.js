@@ -56,18 +56,21 @@ window.__ModuleLoader__.load({
         petDeepFail: '深度测试失败（24 小时内）',
         poolTitle: '模型池',
         poolSubtitle:
-          '一个池 = 一组供自动切换使用的模型。受管应用（桌面助手、自动化面板等）用的就是这里的池；不选任何池时不做限制',
-        poolCount: '已选 {n} 个 · 当前可用 {ok} 个 · 候选 {total} 个（可用 {usable}）',
-        poolTabHint: '{name}：已选 {n} 个',
+          '默认池就是全部可用模型，自动全部开启，可以逐个关闭；其它池由你自己新建，用来限定自动切换的范围',
+        poolCount: '已启用 {n} 个 · 当前可用 {ok} 个 · 候选 {total} 个（可用 {usable}）',
+        poolTabHint: '{name}：已启用 {n} 个',
         poolNewPlaceholder: '新池名称',
         poolCreate: '新建',
         poolAllModels: '全部可用模型',
         poolDelete: '删除',
         poolDeleteHint: '删除当前模型池「{name}」',
-        poolDeleteReserved: '「全部可用模型」与 pet 是保留池，不能删除',
+        poolDeleteReserved: '「全部可用模型」是默认池，不能删除',
         poolDeleteConfirm: '删除模型池「{name}」？池内已勾选的模型会一起删除，会话绑定也会解除。',
         poolDeleted: '已删除模型池「{name}」',
-        poolDefaultHint: '不选任何池（跟随默认）= 全部可用模型；要限制自动切换的范围，就新建一个池。',
+        poolDefaultHint: '默认池 = 全部可用模型，自动全部开启；不想要某个模型就在这一行把它关掉（选择器和自动切换都会跳过它）。要限制自动切换范围，就新建一个池。',
+        poolModelOff: '已关闭',
+        poolBatchOn: '把筛选出的 {n} 个打开',
+        poolBatchOff: '把筛选出的 {n} 个关闭',
         switchTitle: '功能开关',
         switchSubtitle: '三个能力各自独立开关；关闭只影响本插件的行为，不改宿主的任何设置，也不需要重启。',
         switchFailover: '自动换模型',
@@ -244,19 +247,22 @@ window.__ModuleLoader__.load({
         petDeepFail: 'Deep test failed within 24h',
         poolTitle: 'Model pools',
         poolSubtitle:
-          'A pool is just a set of models auto switching may use. Managed clients (a desktop pet, an embedded panel) consume the same pools. No pool selected means no restriction.',
-        poolCount: 'Selected {n} · available now {ok} · candidates {total} (usable {usable})',
-        poolTabHint: '{name}: {n} selected',
+          'The default pool is every available model, all switched on, each can be turned off. Extra pools narrow what automatic switching may use.',
+        poolCount: 'Enabled {n} · available now {ok} · candidates {total} (usable {usable})',
+        poolTabHint: '{name}: {n} enabled',
         poolNewPlaceholder: 'New pool name',
         poolCreate: 'Create',
         poolAllModels: 'All available models',
         poolDelete: 'Delete',
         poolDeleteHint: 'Delete the current pool “{name}”',
-        poolDeleteReserved: '“All available models” and pet are reserved pools and cannot be deleted',
+        poolDeleteReserved: '“All available models” is the default pool and cannot be deleted',
         poolDeleteConfirm: 'Delete the pool “{name}”? Its selection is removed and session bindings are released.',
         poolDeleted: 'Pool “{name}” deleted',
         poolDefaultHint:
-          'With no pool selected (follow default) the whole set of available models is used. Create a pool to narrow automatic switching.',
+          'The default pool is every available model, all switched on. Turn a row off to keep that model out of the picker and out of automatic switching. Create a pool to narrow automatic switching.',
+        poolModelOff: 'Off',
+        poolBatchOn: 'Turn the {n} filtered on',
+        poolBatchOff: 'Turn the {n} filtered off',
         switchTitle: 'Feature switches',
         switchSubtitle:
           'Each capability can be turned on or off independently. Turning one off only changes this plugin; no host setting is written and no restart is needed.',
@@ -896,8 +902,8 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
     }
 
     // [@ 2026-12-07T15:05:00+08:00 | 通用模型池面板,搜索/厂商筛选/批量选择 | 重构 | client.js#PetPool]
-    // 模型池 = 一组 provider/model。外部应用只是其中一个保留池名（`pet`），
-    // 任何项目、任何受管客户端都能用自己的池，插件不预设任何产品。
+    // 模型池 = 一组 provider/model。默认池固定是「全部可用模型」，
+    // 其它池由用户自建；受管应用（桌面助手、自动化面板）读的也是默认池，插件不预设任何产品。
     //
     // 便捷性（用户明确要求）：几百个模型 / 几十个厂商时不能让人滚着找。
     // 因此这里是「搜索 + 厂商筛选 + 状态筛选 + 排序 + 批量勾选/取消」，
@@ -989,7 +995,7 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
 
     function ModelPools(props) {
       const t = props.t ?? ((key) => key)
-      const [poolName, setPoolName] = useState('pet')
+      const [poolName, setPoolName] = useState('session')
       const [data, setData] = useState(null)
       const [poolList, setPoolList] = useState([])
       const [busy, setBusy] = useState(false)
@@ -1052,6 +1058,27 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         }
       }
 
+      // 默认池的「开关」不是池成员，而是模型自己的启用状态（和厂商清单里那个开关同一个动作）。
+      const setEnabled = async (keys, enabled, message) => {
+        if (!Array.isArray(keys) || keys.length === 0) return
+        setBusy(true)
+        setNotice('')
+        try {
+          await request('/toggle', {
+            method: 'POST',
+            body: JSON.stringify({ keys, enabled }),
+          })
+          setNotice(message ?? '')
+          setError('')
+          await load(poolName)
+          loadList()
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        } finally {
+          setBusy(false)
+        }
+      }
+
       const selected = new Set(data?.selected ?? [])
       const candidates = data?.candidates ?? []
       const usableCount = candidates.filter((item) => item.usable !== false).length
@@ -1077,7 +1104,15 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
       })
       const shown = sorted.slice(0, limit)
 
+      const isDefaultPool = Boolean(data?.default)
       const toggle = (key) => {
+        if (isDefaultPool) {
+          // 默认池不是「成员名单」，而是「全员 + 每个模型的开关」：
+          // 关掉就是把这个模型从选择器和自动切换里摘出去，和厂商清单里的开关是同一个动作。
+          const row = candidates.find((item) => item.key === key)
+          void setEnabled([key], row ? row.enabled === false : true, t('modelOff', { name: key }))
+          return
+        }
         const next = selected.has(key)
           ? (data?.selected ?? []).filter((item) => item !== key)
           : [...(data?.selected ?? []), key]
@@ -1086,6 +1121,10 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
 
       const batch = (mode) => {
         const keys = sorted.map((item) => item.key)
+        if (isDefaultPool) {
+          void setEnabled(keys, mode === 'add', t(mode === 'add' ? 'poolBatchOn' : 'poolBatchOff', { n: keys.length }))
+          return
+        }
         if (mode === 'add') save({ add: keys })
         else save({ remove: keys, why: 'batch' })
       }
@@ -1113,7 +1152,7 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         }
       }
 
-      const canDelete = Boolean(poolName) && poolName !== 'pet' && poolName !== 'session'
+      const canDelete = Boolean(poolName) && poolName !== 'session'
 
       const deletePool = async () => {
         if (!canDelete) return
@@ -1123,7 +1162,7 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         try {
           await request('/pools', { method: 'POST', body: JSON.stringify({ name: poolName, delete: true }) })
           const gone = poolName
-          setPoolName('pet')
+          setPoolName('session')
           setNotice(t('poolDeleted', { name: gone }))
           setError('')
           await loadList()
@@ -1159,12 +1198,13 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
             ),
           ),
         ),
-        // 池切换 + 新建 + 删除
+        // 池切换 + 新建 + 删除：默认池永远排第一，且不能被删
         h(
           'div',
           { className: 'mh-pool-tabs' },
-          (poolList.length > 0 ? poolList : [{ name: 'pet', count: 0 }, { name: 'session', count: 0 }])
-            .filter((item) => item.name !== 'session')
+          (poolList.length > 0 ? poolList : [{ name: 'session', count: 0, default: true }])
+            .slice()
+            .sort((a, b) => (b.default ? 1 : 0) - (a.default ? 1 : 0))
             .map((item) =>
               h(
                 'button',
@@ -1180,7 +1220,7 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                     setNotice('')
                   },
                 },
-                item.name === 'session' ? t('poolAllModels') : item.name,
+                item.default ? t('poolAllModels') : item.name,
                 h('span', { className: 'mh-pool-tab-count' }, String(item.count ?? 0)),
               ),
             ),
@@ -1260,12 +1300,12 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
           h(
             'button',
             { type: 'button', className: 'mh-btn', disabled: busy || sorted.length === 0, onClick: () => batch('add') },
-            t('poolBatchAdd', { n: sorted.length }),
+            isDefaultPool ? t('poolBatchOn', { n: sorted.length }) : t('poolBatchAdd', { n: sorted.length }),
           ),
           h(
             'button',
             { type: 'button', className: 'mh-btn', disabled: busy || sorted.length === 0, onClick: () => batch('remove') },
-            t('poolBatchRemove', { n: sorted.length }),
+            isDefaultPool ? t('poolBatchOff', { n: sorted.length }) : t('poolBatchRemove', { n: sorted.length }),
           ),
         ),
         h(
@@ -1359,10 +1399,12 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                     ),
                     h(
                       'span',
-                      { className: 'mh-badge ' + (candidate.usable === false ? 'mh-warn' : 'mh-ok') },
-                      candidate.usable === false
-                        ? t(candidate.reason === 'offline' ? 'petOffline' : 'petDeepFail')
-                        : t('stateOk'),
+                      { className: 'mh-badge ' + (isDefaultPool && candidate.enabled === false ? 'mh-warn' : candidate.usable === false ? 'mh-warn' : 'mh-ok') },
+                      isDefaultPool && candidate.enabled === false
+                        ? t('poolModelOff')
+                        : candidate.usable === false
+                          ? t(candidate.reason === 'offline' ? 'petOffline' : 'petDeepFail')
+                          : t('stateOk'),
                     ),
                     h(
                       'button',
