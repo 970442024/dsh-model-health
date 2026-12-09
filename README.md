@@ -15,6 +15,23 @@
 > 插件本身**不包含**任何厂商密钥、账号、本机路径或第三方产品的私有对接。
 > 厂商列表来自宿主配置；模型池由用户自己勾选；没有配置任何产品也能完整工作。
 
+## 安装
+
+给任意一个 profile 加这个插件（桌面、手机宿主都一样）：
+
+```bash
+# 从 GitHub 装（跟 master 更新）
+dsh plugin --profile <你的profile> add github:970442024/dsh-model-health
+
+# 或装 release 里的 tarball（更快、可离线复用）
+dsh plugin --profile <你的profile> add https://github.com/970442024/dsh-model-health/releases/download/v0.3.4/dsh-model-health-0.3.4.tgz
+```
+
+装完自检：
+
+- `GET http://127.0.0.1:19387/api/model-health/v1/status` 返回 `ok:true`
+- 输入框左侧那一排会出现「自动」胶囊，点开能开关 Auto、选模型池
+
 ---
 
 ## 功能
