@@ -1146,7 +1146,13 @@ export function createAutoContinue(ctx, deps = {}) {
     dispose,
     composeContinueText,
     // 排障/测试用：读出某会话当前的任务锚点（不对外暴露 HTTP，避免把用户原话带进接口）。
-    anchorOf: (sessionId) => chains.get(sessionId)?.anchor,
+    // 传 session 时按需从会话事件流补建锚点（冷启动/插件重启后用真实日志回放，不伪造事件）。
+    anchorOf: (sessionId, session) => {
+      const id = String(sessionId ?? '')
+      if (!id) return undefined
+      if (session) return entryFor(id, Date.now(), session).anchor
+      return chains.get(id)?.anchor
+    },
     config: cfg,
     stats,
     recent,

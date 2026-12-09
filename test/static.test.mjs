@@ -100,6 +100,24 @@ test('declared package entry points all exist', () => {
   }
 })
 
+test('the version reported over HTTP matches package.json', () => {
+  // 一次真实踩坑：0.3.4 的代码已经跑起来，/v1/status 仍然报 0.3.3，
+  // 于是「到底加载了哪份代码」只能靠猜。版本号必须是单一事实来源。
+  const pkg = JSON.parse(read('package.json'))
+  const text = code('index.js')
+  const found = /const PLUGIN_VERSION = '([^']+)'/.exec(text)
+  assert.ok(found, 'PLUGIN_VERSION must be declared as a literal')
+  assert.equal(found[1], pkg.version)
+})
+
+test('the switching window floor is observable through a read-only probe', () => {
+  // 0.3.4 事故的验收方式：给定「上下文 + 余量」，在真实目录里看会挑谁。
+  const text = code('index.js')
+  assert.ok(text.includes('/probe/pick'), 'read-only pick probe must exist')
+  assert.ok(text.includes('Object.assign(failover.stats, before)'), 'the probe must restore stats counters')
+  assert.ok(text.includes('headroomFloor('), 'the probe must use the same headroom rule as real switching')
+})
+
 test('every locale file is valid JSON with the same key set', () => {
   const dir = join(root, 'locale')
   const files = readdirSync(dir).filter((name) => name.endsWith('.json'))
@@ -257,6 +275,23 @@ test('the pet pool is gone; the legacy endpoint still answers', () => {
   assert.ok(!pools.includes('if (!pools[PET_POOL]) pools[PET_POOL] = normalizePool'), 'loading must not recreate pet')
   assert.ok(index.includes("deprecated: true"), '/pet writes must say they were not applied')
   assert.ok(index.includes('applied: false'), '/pet writes must not pretend to succeed')
+})
+
+test('the Auto menu escapes the composer card and stays inside the viewport', () => {
+  const client = code('client.js')
+  // 2026-12-09 用户实测：Auto 菜单跑到窗口边界外被遮挡。
+  // 根因是它被渲染在输入框卡片里，而卡片带 backdrop-filter（使自身成为 fixed 的包含块）
+  // 和 overflow:hidden（裁掉超出的子节点）。回归必须锁住三件事：
+  assert.ok(client.includes('createPortal'), 'the menu must be portalled out of the composer card')
+  assert.ok(client.includes("document.body.appendChild(host)"), 'the portal host must live under <body>')
+  assert.ok(client.includes("'--dsw-alias-bg-layer-1'"), 'theme variables cannot be inherited under <body>, they must be copied')
+  // 关闭判定必须把 portal 里的菜单也算「内部」，否则点菜单项会先被当成外部点击关掉。
+  assert.ok(client.includes("closest?.('.mh-auto-wrap, .mh-auto-menu')"), 'outside-click must treat menu clicks as inside')
+  // 定位必须双向夹紧并在上方放不下时翻转到下方。
+  assert.ok(client.includes('roomAbove'), 'positioning needs to know how much room is above the button')
+  assert.ok(client.includes('roomBelow'), 'positioning needs to know how much room is below the button')
+  assert.ok(/openAbove\s*\?/.test(client), 'the menu must flip below the button when it does not fit above')
+  assert.equal(/bottom: menuPos\.bottom/.test(client), false, 'the old unclamped bottom placement must be gone')
 })
 
 test('no shipped source contains an absolute drive path or credential literal', () => {

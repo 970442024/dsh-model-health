@@ -46,6 +46,18 @@ model treated that system hint as the task. Four independent fixes, each switcha
   `autoContinue.anchorOf(sessionId)`.
 - Regression suite: `test/continuity.test.mjs` (22 offline cases).
 
+### Fixed
+
+- **The Auto menu is rendered into a portal.** It used to be a child of the composer card,
+  and that card carries `backdrop-filter` (which makes it the containing block of
+  `position: fixed`) plus `overflow: hidden` (which clips descendants). The menu was therefore
+  offset away from the button and cut off at the window edge. It now mounts under
+  `document.body` with the theme variables copied over, is measured and clamped inside the
+  viewport, flips below the button when there is no room above, and the outside-click check
+  keeps treating menu clicks as inside.
+- **The read-only pick probe**: `GET /api/model-health/probe/pick` replays the window floor
+  against the real catalog without touching counters or config.
+
 ## [0.3.3] — 2026-12-08
 
 The Auto switch could not be operated. Two independent causes, both fixed.

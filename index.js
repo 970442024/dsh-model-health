@@ -5,6 +5,7 @@ import { homedir, networkInterfaces } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createFailover } from './failover.js'
 import { createAutoContinue } from './auto-continue.js'
+import { headroomFloor } from './lib/session-context.js'
 import { scoreModel, rankModels, tierById, preferSameBand } from './lib/rank.js'
 import {
   normalizePools,
@@ -27,7 +28,7 @@ import {
 } from './lib/consumers.js'
 import { createForwarder, generateKey, maskKey, writeOpenAIResponse } from './lib/forwarder.js'
 
-const PLUGIN_VERSION = '0.3.3'
+const PLUGIN_VERSION = '0.3.4'
 const PROTOCOL_BASE = '/api/model-health/v1'
 
 // [@ 2026-11-07T14:05:00+08:00 | 探测流量必须逃出failover,否则健康结论记在别人头上 | 修复 | index.js#L8-L14 | 关联:failover.js#L1755]
@@ -2774,6 +2775,67 @@ export function apply(ctx, entryConfig = {}) {
         }),
       })
 
+      // [@ 2026-12-09T14:10:00+08:00 | 换模型窗口地板可实测,只读探测,不污染真实计数 | 增强 | index.js#L2689 | 关联:README.md#上下文安全0.3.4]
+      // 事故复现口径：给定「当前上下文 + 余量」，看这台机器上真实的模型目录里会挑谁。
+      // 只读：不写配置、不改开关、不发模型请求；探测期间的 stats 计数在返回前还原，
+      // 免得把一次诊断算成一次真实切换（排障时 windowFiltered 之类必须是真实流量）。
+      const disposeProbePick = ctx.webServer.register({
+        kind: 'exact',
+        path: `${API_BASE}/probe/pick`,
+        handler: guard(async (req, res) => {
+          if (!failover) return json(res, 200, { ok: false, reason: 'failover-unavailable' })
+          let url
+          try {
+            url = new URL(req.url ?? '/', 'http://127.0.0.1')
+          } catch {
+            url = new URL('http://127.0.0.1/')
+          }
+          const q = url.searchParams
+          const provider = q.get('provider')
+          const model = q.get('model')
+          if (!provider || !model) {
+            return json(res, 400, { ok: false, error: 'provider and model are required' })
+          }
+          const num = (name) => {
+            const value = Number(q.get(name))
+            return Number.isFinite(value) && value > 0 ? value : 0
+          }
+          const contextTokens = num('contextTokens')
+          const hardWindow = Math.max(num('hardWindow'), contextTokens)
+          const minWindow = num('minWindow') || headroomFloor(hardWindow, failover.config?.windowHeadroomTokens)
+          const options = {
+            minWindow,
+            hardWindow,
+            ...(q.get('otherProviders') === '1' ? { otherProvidersOnly: true } : {}),
+            ...(q.get('includeCurrent') === '1' ? { includeCurrent: true } : {}),
+          }
+          const before = { ...failover.stats }
+          let picked
+          try {
+            picked = await failover.pickRoute({ provider, model }, options)
+          } finally {
+            Object.assign(failover.stats, before)
+          }
+          const explain = String(q.get('explain') ?? '')
+            .split(',')
+            .map((item) => item.trim())
+            .filter(Boolean)
+            .map((key) => {
+              const at = key.indexOf('/')
+              if (at <= 0) return { key, unknown: true }
+              return { key, ...failover.infoOf(key.slice(0, at), key.slice(at + 1)) }
+            })
+          return json(res, 200, {
+            ok: true,
+            request: { current: { provider, model }, contextTokens, hardWindow, minWindow, options },
+            picked: picked ?? null,
+            pickedInfo: picked ? failover.infoOf(picked.provider, picked.model) : null,
+            explain,
+            note: 'read-only probe: stats counters are restored after the call',
+          })
+        }),
+      })
+
       // 功能总开关：自动切换 / 失败后自动续写 / 定时健康检测。
       // 三个都能「开」也能「关」，关掉只影响本插件行为，不改宿主的任何设置。
       const disposePrefs = ctx.webServer.register({
@@ -3614,6 +3676,7 @@ export function apply(ctx, entryConfig = {}) {
         disposeAutoMode()
         disposeAutoContinue()
         disposePrefs()
+        disposeProbePick()
         disposeDiag()
         disposeFibers()
         disposeCompactionGate()

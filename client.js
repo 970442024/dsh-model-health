@@ -4,6 +4,34 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const { useCallback, useEffect, useRef, useState } = React
+    // [@ 2026-12-09T18:05:00+08:00 | 浮层被输入框卡片裁掉,菜单必须挂到 body | 修复 | client.js#L2190 | 关联:ui-conversation/lib/client.js#DXuOLW_card]
+    // 事故：Auto 菜单「跑到窗口边界并被遮挡」。根因不是定位算错，是它被渲染在输入框卡片内部，
+    // 而那张卡片同时带 `backdrop-filter: var(--dsw-menu-backdrop-filter)` 与 `overflow:hidden`：
+    // ① backdrop-filter 让它成为 position:fixed 的包含块 → left/top 变成了「相对卡片」，
+    //    于是浮层被推到卡片外/窗口边缘；② overflow:hidden 再把超出卡片的部分裁掉。
+    // 结论：浮层必须渲染到 document.body 下（portal），主题变量从按钮上搬过去。
+    const ReactDOM = (() => {
+      try {
+        return require('react-dom')
+      } catch {
+        return null
+      }
+    })()
+    const createPortal = typeof ReactDOM?.createPortal === 'function' ? ReactDOM.createPortal : null
+    const useLayoutEffect = React.useLayoutEffect ?? useEffect
+    // 浮层用到的主题变量（body 下拿不到应用容器上定义的变量，逐个从按钮上取解析后的值）
+    const MENU_THEME_VARS = [
+      '--dsw-alias-bg-layer-1',
+      '--dsw-alias-border-l1',
+      '--dsw-alias-label-primary',
+      '--dsw-alias-label-secondary',
+      '--dsw-alias-label-tertiary',
+      '--dsw-alias-fill-l2',
+      '--dsw-alias-border-l2',
+      '--dsw-static-deepseek-500',
+    ]
+    // 定位完成前先隐藏，避免第一帧出现在错误位置（React 不会覆盖这里被命令式改写的值）
+    const HIDDEN_MENU_STYLE = { visibility: 'hidden' }
 
     const NS = 'model-health'
     const API = (() => {
@@ -560,9 +588,9 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
 @media (prefers-reduced-motion: reduce) {
   .mh-auto-model[aria-pressed='true'] .mh-auto-dot { animation:none; }
 }
-/* 自动按钮菜单：会话级模型池选择。挂在按钮上方，样式只用主题变量，跟随明暗主题。 */
+/* 自动按钮菜单：会话级模型池选择。挂在 body 下、position:fixed，样式只用主题变量，跟随明暗主题。 */
 .mh-auto-wrap { position:relative; display:inline-flex; flex:0 0 auto; min-width:0; }
-.mh-auto-menu { position:fixed; z-index:60; width:272px;
+.mh-auto-menu { position:fixed; z-index:1100; width:272px;
   max-height:min(60vh, 340px); overflow:auto; padding:6px; box-sizing:border-box;
   border-radius:12px; border:1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
@@ -1864,11 +1892,12 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
       const [bound, setBound] = useState(null)
       const [resolvedPool, setResolvedPool] = useState(null)
       const [menuBusy, setMenuBusy] = useState(false)
-      // 菜单用 fixed 定位并按按钮实时测量：输入框工具条常常带 overflow，absolute 会被裁掉。
-      const [menuPos, setMenuPos] = useState(null)
+      // 浮层宿主：菜单挂到 body 下（输入框卡片的 backdrop-filter 会把它变成 fixed 的包含块并裁掉）。
+      const [portalHost, setPortalHost] = useState(null)
       // 输入框工具条太窄时折叠成状态点：宽度自适应，绝不挤压宿主自己的控件。
       const [compact, setCompact] = useState(false)
       const seatRef = useRef(null)
+      const menuRef = useRef(null)
 
       useEffect(() => {
         const el = seatRef.current
@@ -1990,18 +2019,6 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
       const openMenu = useCallback(async () => {
         if (busy) return
         const next = !menuOpen
-        if (next) {
-          try {
-            const rect = seatRef.current?.getBoundingClientRect?.()
-            if (rect) {
-              const width = 272
-              setMenuPos({
-                left: Math.max(8, Math.min(rect.left, (window.innerWidth || 1024) - width - 8)),
-                bottom: Math.max(8, (window.innerHeight || 768) - rect.top + 8),
-              })
-            }
-          } catch {}
-        }
         setMenuOpen(next)
         if (!next) return
         try {
@@ -2049,7 +2066,8 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         if (!menuOpen) return undefined
         const onDown = (event) => {
           try {
-            if (event.target?.closest?.('.mh-auto-wrap')) return
+            // 浮层已 portal 到 body 下，不再在 .mh-auto-wrap 里面：两个都要放行，否则点菜单项会先被关掉。
+            if (event.target?.closest?.('.mh-auto-wrap, .mh-auto-menu')) return
           } catch {}
           setMenuOpen(false)
         }
@@ -2063,6 +2081,87 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
           window.removeEventListener('scroll', close, true)
         }
       }, [menuOpen])
+
+      // 浮层宿主：菜单打开期间在 body 末尾挂一个容器，并把按钮上解析后的主题变量搬过去。
+      useEffect(() => {
+        if (!menuOpen) {
+          setPortalHost(null)
+          return undefined
+        }
+        let host
+        try {
+          host = document.createElement('div')
+          host.className = 'mh-auto-portal'
+          host.setAttribute('data-mh-portal', '1')
+          const seat = seatRef.current
+          if (seat && typeof getComputedStyle === 'function') {
+            const cs = getComputedStyle(seat)
+            for (const name of MENU_THEME_VARS) {
+              const value = cs.getPropertyValue(name)
+              if (value) host.style.setProperty(name, String(value).trim())
+            }
+          }
+          document.body.appendChild(host)
+        } catch {
+          host = undefined
+        }
+        setPortalHost(host ?? null)
+        return () => {
+          setPortalHost(null)
+          try {
+            host?.remove()
+          } catch {}
+        }
+      }, [menuOpen])
+
+      // 浮层定位：优先开在按钮上方，上方放不下再翻到下方；整块夹进视口，必要时限高内部滚动。
+      // 不用 state 驱动（会多一轮渲染并闪烁），直接写 DOM；量不到就保持隐藏，绝不留在未知位置。
+      useLayoutEffect(() => {
+        if (!menuOpen) return
+        const menu = menuRef.current
+        const seat = seatRef.current
+        if (!menu || !seat) return
+        try {
+          const vw = window.innerWidth || document.documentElement?.clientWidth || 1024
+          const vh = window.innerHeight || document.documentElement?.clientHeight || 768
+          const margin = 8
+          const gap = 6
+          const rect = seat.getBoundingClientRect()
+          const width = Math.max(180, Math.min(272, vw - margin * 2))
+          // scrollHeight 是内容自然高度（不受当前 max-height 限制），用它判断两侧够不够
+          const natural = Math.max(menu.scrollHeight || 0, 0)
+          const roomAbove = rect.top - gap - margin
+          const roomBelow = vh - rect.bottom - gap - margin
+          const cap = Math.max(160, Math.min(340, Math.round(vh * 0.6)))
+          const fitsAbove = natural > 0 && natural <= roomAbove
+          const fitsBelow = natural > 0 && natural <= roomBelow
+          const openAbove = fitsAbove || (!fitsBelow && roomAbove >= roomBelow)
+          const maxHeight = Math.max(120, Math.min(cap, openAbove ? roomAbove : roomBelow))
+          const height = Math.min(natural || maxHeight, maxHeight)
+          const left = Math.max(margin, Math.min(rect.left, vw - width - margin))
+          const top = openAbove
+            ? Math.max(margin, rect.top - gap - height)
+            : Math.min(vh - margin - height, rect.bottom + gap)
+          const style = menu.style
+          style.width = width + 'px'
+          style.maxHeight = maxHeight + 'px'
+          style.left = left + 'px'
+          style.top = top + 'px'
+          // 万一 body 侧仍有包含块偏移（宿主给 body/包裹层加 transform），按实测差值抵消一次。
+          const placed = menu.getBoundingClientRect()
+          const dx = Math.round(placed.left - left)
+          const dy = Math.round(placed.top - top)
+          if (dx !== 0 || dy !== 0) {
+            style.left = left - dx + 'px'
+            style.top = top - dy + 'px'
+          }
+          style.visibility = 'visible'
+        } catch {
+          try {
+            menu.style.visibility = 'visible'
+          } catch {}
+        }
+      })
 
       // [@ 2026-10-24T01:50:00+08:00 | Auto开启锁定模型选择器,关闭才可手选 | 项目 | client.js#L520-L580]
       // 用户明确要求：Auto 开着时不允许手动选模型，只有关掉 Auto 才能选。
@@ -2163,6 +2262,8 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
 
       if (!sessionId) return null
       const poolLabel = (pool) => pool?.label || pool?.name || ''
+      // 有 createPortal 就挂到 body 下；拿不到时退化为就地渲染，定位逻辑仍会把浮层夹进视口。
+      const portalize = (node) => (createPortal && portalHost ? createPortal(node, portalHost) : node)
       return h(
         'span',
         { className: 'mh-auto-wrap' },
@@ -2188,9 +2289,10 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
           h('span', { className: 'mh-auto-label' }, t('autoLabel')),
         ),
         menuOpen
-          ? h(
-              'div',
-              { className: 'mh-auto-menu', role: 'menu', style: menuPos ? { left: menuPos.left, bottom: menuPos.bottom } : undefined },
+          ? portalize(
+              h(
+                'div',
+                { ref: menuRef, className: 'mh-auto-menu', role: 'menu', style: HIDDEN_MENU_STYLE },
               h(
                 'div',
                 { className: 'mh-auto-menu-head' },
@@ -2273,6 +2375,7 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                 ? h('div', { className: 'mh-auto-empty' }, t('autoMenuEmpty'))
                 : null,
               h('div', { className: 'mh-auto-empty' }, t('autoMenuHint')),
+              ),
             )
           : null,
       )
