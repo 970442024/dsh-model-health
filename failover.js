@@ -2714,5 +2714,9 @@ export function createFailover(ctx, deps = {}) {
     dispose,
     selfTest,
     config: cfg,
+    // 只读诊断出口：`/probe/pick` 要复现一次真实的挑模型，再把计数原样还原，
+    // 否则一次诊断会被算成一次真实切换（排障时 windowFiltered 之类必须来自真实流量）。
+    // 调用方只允许读、或「读快照 → 调用 → 写回快照」，不得据此改配置。
+    stats,
   }
 }

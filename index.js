@@ -2779,6 +2779,23 @@ export function apply(ctx, entryConfig = {}) {
       // 事故复现口径：给定「当前上下文 + 余量」，看这台机器上真实的模型目录里会挑谁。
       // 只读：不写配置、不改开关、不发模型请求；探测期间的 stats 计数在返回前还原，
       // 免得把一次诊断算成一次真实切换（排障时 windowFiltered 之类必须是真实流量）。
+      const countersOf = () => {
+        const live = failover?.stats
+        if (!live || typeof live !== 'object') return null
+        // 深一层：recent/errorCodes 是引用类型，浅拷贝会让探测期间的写入漏回活对象。
+        return {
+          plain: { ...live },
+          errorCodes: { ...(live.errorCodes ?? {}) },
+          recent: Array.isArray(live.recent) ? live.recent.slice() : [],
+        }
+      }
+      const restoreCounters = (snapshot) => {
+        const live = failover?.stats
+        if (!snapshot || !live || typeof live !== 'object') return
+        Object.assign(live, snapshot.plain)
+        live.errorCodes = snapshot.errorCodes
+        live.recent = snapshot.recent
+      }
       const disposeProbePick = ctx.webServer.register({
         kind: 'exact',
         path: `${API_BASE}/probe/pick`,
@@ -2809,12 +2826,12 @@ export function apply(ctx, entryConfig = {}) {
             ...(q.get('otherProviders') === '1' ? { otherProvidersOnly: true } : {}),
             ...(q.get('includeCurrent') === '1' ? { includeCurrent: true } : {}),
           }
-          const before = { ...failover.stats }
+          const before = countersOf()
           let picked
           try {
             picked = await failover.pickRoute({ provider, model }, options)
           } finally {
-            Object.assign(failover.stats, before)
+            restoreCounters(before)
           }
           const explain = String(q.get('explain') ?? '')
             .split(',')

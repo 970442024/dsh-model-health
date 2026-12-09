@@ -114,7 +114,11 @@ test('the switching window floor is observable through a read-only probe', () =>
   // 0.3.4 事故的验收方式：给定「上下文 + 余量」，在真实目录里看会挑谁。
   const text = code('index.js')
   assert.ok(text.includes('/probe/pick'), 'read-only pick probe must exist')
-  assert.ok(text.includes('Object.assign(failover.stats, before)'), 'the probe must restore stats counters')
+  // 计数器还原必须走深一层的快照：stats.recent / errorCodes 是引用类型，
+  // 浅拷贝（{...stats} 再 Object.assign）会把探测期间的写入漏回活对象。
+  assert.ok(text.includes('countersOf()'), 'the probe must snapshot counters before picking')
+  assert.ok(text.includes('restoreCounters(before)'), 'the probe must restore stats counters')
+  assert.ok(/\bstats,\s*\n\s*\}\s*\n\}/.test(code('failover.js')), 'failover must expose its counters for the restore path')
   assert.ok(text.includes('headroomFloor('), 'the probe must use the same headroom rule as real switching')
 })
 
