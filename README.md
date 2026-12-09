@@ -136,21 +136,53 @@ baseURL = '<host>/api/model-health/bridge/v1'                 // 挂在宿主端
 
 ## 安装
 
-1. 把本仓库放到任意目录。
-2. 在 DSH profile 的 `package.json` 里把包加入 `dsh.profile.bundles`（排在依赖它的插件之前）。
-3. 在 profile 的 `node_modules` 里为它建目录联接（或正常安装）。
+插件以「profile 包」的形式加载：profile 的 `package.json` 声明它，`node_modules` 里能解析到它，
+重启后生效。下面两种方式任选一种。
+
+### 方式 A：从源码目录安装（当前推荐，无需发布到 npm）
+
+1. 把本仓库放到任意目录（例如 `<path-to-repo>`）。
+2. 在 profile 的 `node_modules` 里建一个指向该目录的目录联接（Windows）：
+
+   ```bat
+   mklink /J "<profile>\node_modules\dsh-model-health" "<path-to-repo>"
+   ```
+
+   `<profile>` 指 `~/.dsh/profiles/desktop`，`<path-to-repo>` 指本仓库所在目录。
+   POSIX 等价做法：`ln -s <path-to-repo> <profile>/node_modules/dsh-model-health`。
+3. 把包名加进 profile 的 `dsh.profile.bundles`（排在 `@deepseek-ai/dsh-base` **之前**）：
+
+   ```jsonc
+   // profile/package.json
+   {
+     "dsh": {
+       "profile": {
+         "bundles": ["dsh-model-health", "@deepseek-ai/dsh-base"]
+       }
+     }
+   }
+   ```
 4. 重启 DSH。
 
-```jsonc
-// profile/package.json
-{
-  "dsh": {
-    "profile": {
-      "bundles": ["dsh-model-health", "@deepseek-ai/dsh-base"]
-    }
-  }
-}
+### 方式 B：用官方插件命令安装（包已发布到 npm 后）
+
+```bat
+resources\runtime\cli\bin\dsh.cmd plugin --profile desktop add "dsh-model-health@0.3.4" -E
 ```
+
+它会把包写进 profile 并装进 profile 的 `node_modules`。**不要**自己 `cd` 进 profile 跑 `pnpm`/`npm`：
+profile 的依赖由官方包装命令转发，手动装容易与运行时版本错位。
+
+### 验证安装成功
+
+重启后：
+
+```bash
+curl -s --cookie "<dsh-auth cookie>" http://127.0.0.1:19387/api/model-health/failover | head -c 200
+# {"ok":true,"enabled":true,...,"windowHeadroomTokens":32768,...}
+```
+
+或直接看设置页里的「模型健康」面板（输入框左侧出现「自动」胶囊也算成功）。
 
 不要用 `settings.update` 或手改 `cordis.yml` 来启用：前者会热重载插件图并打断会话，
 后者会被下一次 profile 重组覆盖。需要持久覆盖请写 `cordis.patch.yml`。
@@ -272,3 +304,20 @@ without touching host settings.
 
 No vendor names, credentials, machine paths or third-party integrations are baked in. See
 [`docs/API.md`](docs/API.md) for the integration contract and `LICENSE` (MIT).
+
+### Install (English)
+
+Symlink this repository into your DSH profile and list it in `dsh.profile.bundles`:
+
+```bat
+mklink /J "<profile>\node_modules\dsh-model-health" "<path-to-repo>"
+```
+
+```jsonc
+{ "dsh": { "profile": { "bundles": ["dsh-model-health", "@deepseek-ai/dsh-base"] } } }
+```
+
+Then restart DSH. Once the package is on npm, the official command works too:
+`resources\runtime\cli\bin\dsh.cmd plugin --profile desktop add "dsh-model-health@0.3.4" -E`.
+Verify with `GET /api/model-health/failover` — the response contains `windowHeadroomTokens`,
+`preferPaidModels` and a `stats` block.
