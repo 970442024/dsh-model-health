@@ -298,6 +298,37 @@ test('the Auto menu escapes the composer card and stays inside the viewport', ()
   assert.equal(/bottom: menuPos\.bottom/.test(client), false, 'the old unclamped bottom placement must be gone')
 })
 
+// 2026-12-09 真机报告：点「自动」后整个会话界面闪退。
+// 机制：菜单关闭时手动 host.remove()，而 React 仍持有 host 的子节点 ⇒ 下一次 commit 的
+// removeChild 抛 NotFoundError，冒泡到会话根错误边界 ⇒ 会话视图整块卸载重建。
+// 这条用例把「宿主常驻 + 渲染兜底 + 不抢焦点 + 不被滚动关掉」钉死，避免回归。
+test('the Auto menu can never take the conversation view down with it', () => {
+  const client = code('client.js')
+  assert.equal(/host\?\.remove\(\)/.test(client), false, 'the portal host must never be removed by hand')
+  assert.equal(/host\.remove\(\)/.test(client), false, 'the portal host must never be removed by hand')
+  assert.ok(/const menuHost = \(\) =>/.test(client), 'the portal host must be a reused singleton')
+  assert.ok(/class MenuBoundary extends React\.Component/.test(client), 'the menu render needs an error boundary')
+  assert.ok(/getDerivedStateFromError/.test(client), 'the boundary must degrade to "no menu", not rethrow')
+  assert.ok(/onMouseDown: keepFocus/.test(client), 'clicking the seat must not steal focus from the editor')
+  assert.ok(/const keepFocus = \(event\) =>/.test(client), 'keepFocus helper must exist')
+  assert.equal(/addEventListener\('scroll', close/.test(client), false, 'scrolling the chat must reposition, not close the menu')
+  assert.ok(/placeRef\.current\?\.\(\)/.test(client), 'scroll/resize must reuse the placement routine')
+})
+
+// 2026-12-09 真机报告：菜单画出来了，但「本会话自动切换」开关和自定义模型池都点不动。
+// 根因：给浮层宿主写了 pointer-events:none，子节点一并失去命中测试。
+// 这条用例锁住「宿主不吃事件，菜单必须吃事件」，避免再犯。
+test('the Auto menu is actually clickable, not just visible', () => {
+  const client = code('client.js')
+  assert.equal(/host\.style\.pointerEvents\s*=\s*'none'/.test(client), false, 'the portal host must not disable pointer events for its children')
+  assert.ok(/\.mh-auto-menu\s*\{[^}]*pointer-events:\s*auto/.test(client), 'the menu itself must accept pointer events')
+  assert.ok(/onClick:\s*toggle/.test(client) || /:\s*poolAuto\s*\?\s*clearPoolAuto\s*:\s*toggle/.test(client), 'the per-session Auto switch must have a click handler')
+  assert.ok(/const clearPoolAuto = useCallback/.test(client), 'a pool that turns Auto on must still let the user turn it off')
+  assert.ok(/pool: null/.test(client), 'turning Auto off from the menu must unbind the forcing pool')
+  assert.ok(/onClick:\s*\(\)\s*=>\s*applyPool\(pool\.name\)/.test(client), 'each custom pool row must have a click handler')
+  assert.ok(/'v1\/bind'|`\/v1\/bind`|\/v1\/bind/.test(client), 'picking a pool must call the bind endpoint')
+})
+
 test('no shipped source contains an absolute drive path or credential literal', () => {
   const files = ['index.js', 'failover.js', 'auto-continue.js', 'client.js', 'cordis.patch.yml']
   for (const name of files) {

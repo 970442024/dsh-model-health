@@ -33,6 +33,52 @@ window.__ModuleLoader__.load({
     // 定位完成前先隐藏，避免第一帧出现在错误位置（React 不会覆盖这里被命令式改写的值）
     const HIDDEN_MENU_STYLE = { visibility: 'hidden' }
 
+    // [@ 2026-12-09T23:40:00+08:00 | 点「自动」整个会话界面闪退,浮层宿主销毁竞态 | 修复 | client.js#L34 | 关联:test/static.test.mjs]
+    // 根因（两次真机复现）：旧实现在关闭菜单时 host.remove()，但 React 仍然持有这个 host 的子节点。
+    // 下一次 commit 时 React 要对已脱离文档的 host 执行 removeChild ⇒ NotFoundError，
+    // 异常冒泡到会话根错误边界 ⇒ 会话视图整块卸载重建（用户看到的「闪退」）。
+    // 结论：浮层宿主必须常驻，只创建、不手动移除；关闭时只卸载 portal 里的子节点。
+    const MENU_HOST_ATTR = 'data-mh-portal'
+    const menuHost = () => {
+      try {
+        const existing = document.querySelector('[' + MENU_HOST_ATTR + '="1"]')
+        if (existing) return existing
+        const host = document.createElement('div')
+        host.className = 'mh-auto-portal'
+        host.setAttribute(MENU_HOST_ATTR, '1')
+        // 常驻宿主不参与布局，也不拦截任何指针事件
+        // [@ 2026-12-09T23:58:00+08:00 | 菜单项点不动,宿主 pointer-events:none 波及子节点 | 修复 | client.js#L47]
+        // 事故：给宿主写了 pointer-events:none，菜单虽然画出来了，但点击穿透到下层 ——
+        // 「本会话自动切换」开关和自定义模型池全都点不动。宿主本身零尺寸，不需要再挡事件。
+        host.style.position = 'static'
+        host.style.width = '0'
+        host.style.height = '0'
+        document.body.appendChild(host)
+        return host
+      } catch {
+        return null
+      }
+    }
+
+    // 菜单渲染兜底：任何一侧抛错都只让菜单消失，绝不把会话界面一起带走。
+    class MenuBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { failed: false }
+      }
+      static getDerivedStateFromError() {
+        return { failed: true }
+      }
+      componentDidCatch(error) {
+        try {
+          console.warn('[model-health] auto menu render failed:', (error && error.message) || error)
+        } catch {}
+      }
+      render() {
+        return this.state.failed ? null : this.props.children
+      }
+    }
+
     const NS = 'model-health'
     const API = (() => {
       try {
@@ -62,6 +108,8 @@ window.__ModuleLoader__.load({
         autoMenuForcedRow: '受管池强制接管',
         autoMenuForcedHint:
           '本会话被受管模型池强制接管（该池打开了「强制自动切换」或「拦截池外模型」），所以这里不能切。要自己控制，请到「模型池」把该池的这两个开关关掉。',
+        autoMenuPoolAutoHint:
+          '当前池自带「自动」所以这里是打开状态：点这一行会取消该池绑定并关闭自动，之后就能自由开关。',
         autoMenuSwitchHint: '点这一行即可开关本会话的自动换模型；开启时官方模型选择器会被锁定，关掉后恢复手动选择。',
         autoMenuEmpty: '还没有模型池。可在下方「模型池」区新建后回到这里选择。',
         autoMenuHint: '选中池后，本会话只在该池内自动切换；「跟随默认」按默认池与工作区规则解析。',
@@ -257,6 +305,8 @@ window.__ModuleLoader__.load({
         autoMenuForcedRow: 'forced by a pool',
         autoMenuForcedHint:
           'A managed model pool forces this session (that pool has “force auto” or “block outside models” on), so it cannot be switched here. Turn those two switches off for that pool under “Model pools” to take control back.',
+        autoMenuPoolAutoHint:
+          'This pool turns Auto on by default. Clicking this row unbinds the pool and switches Auto off; afterwards you can toggle it freely.',
         autoMenuSwitchHint: 'Click this row to turn auto switching on or off for this session. While it is on the official model picker stays locked; turn it off to pick a model yourself.',
         autoMenuEmpty: 'No pool yet. Create one in the “Model pools” section below, then come back.',
         autoMenuHint: 'Once a pool is chosen, this session only switches inside it. “Follow default” resolves via the default pool and workspace rules.',
@@ -590,7 +640,8 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
 }
 /* 自动按钮菜单：会话级模型池选择。挂在 body 下、position:fixed，样式只用主题变量，跟随明暗主题。 */
 .mh-auto-wrap { position:relative; display:inline-flex; flex:0 0 auto; min-width:0; }
-.mh-auto-menu { position:fixed; z-index:1100; width:272px;
+.mh-auto-portal { position:static; width:0; height:0; overflow:visible; }
+.mh-auto-menu { position:fixed; z-index:1100; width:272px; pointer-events:auto;
   max-height:min(60vh, 340px); overflow:auto; padding:6px; box-sizing:border-box;
   border-radius:12px; border:1px solid var(--dsw-alias-border-l1);
   background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
@@ -1883,6 +1934,9 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
       const [enabled, setEnabled] = useState(false)
       // 外部应用工作区的会话：Auto 由插件强制接管，按钮不可关、官方选择器常锁
       const [petSession, setPetSession] = useState(false)
+      // enforce（池硬隔离）与 poolAuto（池自带自动）必须分开：前者禁用开关，后者允许用户点掉
+      const [petEnforce, setPetEnforce] = useState(false)
+      const [poolAuto, setPoolAuto] = useState(false)
       const [busy, setBusy] = useState(false)
       // [@ 2026-12-08T07:20:00+08:00 | 自动菜单可选池,会话级绑池 | 项目 | client.js#L1558 | 关联:index.js#switch-status.bound]
       // 用户要的是：在某个会话的输入框「自动」里直接挑一个模型池，让这个会话（或这个插件）
@@ -1898,6 +1952,8 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
       const [compact, setCompact] = useState(false)
       const seatRef = useRef(null)
       const menuRef = useRef(null)
+      // 重定位入口：滚动/缩放时调用同一套测量逻辑（不重新渲染，避免闪烁）
+      const placeRef = useRef(null)
 
       useEffect(() => {
         const el = seatRef.current
@@ -1958,6 +2014,14 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
               // pet:true（那是给外部应用老客户端探活用的）。把它当「被接管」会让
               // 每个会话的「自动」开关都变灰不可点、选择器一直被锁（0.3.2 实测问题）。
               setPetSession(payload?.forced === true)
+              // [@ 2026-12-09T23:59:00+08:00 | 池自带的自动被误当成硬强制,开关永远点不动 | 修复 | client.js#L2009]
+              // forced 是 `autoMode || enforce` 的合并口径，但两者语义不同：
+              //   enforce=true  → 池真的隔离（池外模型不让用），开关必须禁用；
+              //   autoMode=true → 只是「选这个池就顺手打开自动」，用户当然可以关掉它。
+              // 用户实测：绑了带 autoMode 的池后，「本会话自动切换」一直是灰的，只能去模型池里改。
+              // 现在把两者分开记：强制态只认 enforce，autoMode 走「点开关 = 取消该池绑定」。
+              setPoolAuto(payload?.autoMode === true && payload?.enforce !== true)
+              setPetEnforce(payload?.enforce === true)
               // 排障：把这个判定结果留给信标，报「还是能手动关」时一眼看出是服务没取到、会话没查到、还是路径没对上
               try {
                 window.__MH_PET_SCOPE__ = payload
@@ -2015,6 +2079,32 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         }
       }, [sessionId, enabled, busy])
 
+      // 池自带的「自动」不该是不可逆的：点开关 = 取消该池绑定并把自动关掉。
+      // （池表里的 autoMode 只是「绑定时就打开」的默认值，不是「永远不能关」。）
+      const clearPoolAuto = useCallback(async () => {
+        if (!sessionId) return
+        setMenuBusy(true)
+        try {
+          await request('/v1/bind', {
+            method: 'POST',
+            body: JSON.stringify({ sessionId: String(sessionId), pool: null }),
+          })
+          const auto = await request('/auto-mode', {
+            method: 'POST',
+            body: JSON.stringify({ sessionId: String(sessionId), enabled: false }),
+          })
+          setEnabled(auto?.enabled === true)
+          setBound(null)
+          setResolvedPool(null)
+          setPoolAuto(false)
+          setPetSession(false)
+        } catch {
+          // 失败就保持原样，用户可以直接重试
+        } finally {
+          setMenuBusy(false)
+        }
+      }, [sessionId])
+
       // 打开菜单时才拉池列表：不打开就不请求，也不影响输入框性能。
       const openMenu = useCallback(async () => {
         if (busy) return
@@ -2071,28 +2161,50 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
           } catch {}
           setMenuOpen(false)
         }
-        const close = () => setMenuOpen(false)
+        // 只跟随重定位，不再「任何滚动就关闭」：会话流式输出时聊天区一直滚动，
+        // 旧逻辑会让菜单刚出现就被关掉（用户看到的「点一下没了」）。
+        let frame = 0
+        const reposition = () => {
+          if (frame) return
+          try {
+            frame = requestAnimationFrame(() => {
+              frame = 0
+              try {
+                placeRef.current?.()
+              } catch {}
+            })
+          } catch {
+            frame = 0
+          }
+        }
+        const onScroll = (event) => {
+          try {
+            if (event.target?.closest?.('.mh-auto-menu')) return
+          } catch {}
+          reposition()
+        }
         document.addEventListener('mousedown', onDown, true)
-        window.addEventListener('resize', close)
-        window.addEventListener('scroll', close, true)
+        window.addEventListener('resize', reposition)
+        window.addEventListener('scroll', onScroll, true)
         return () => {
+          if (frame) {
+            try {
+              cancelAnimationFrame(frame)
+            } catch {}
+          }
           document.removeEventListener('mousedown', onDown, true)
-          window.removeEventListener('resize', close)
-          window.removeEventListener('scroll', close, true)
+          window.removeEventListener('resize', reposition)
+          window.removeEventListener('scroll', onScroll, true)
         }
       }, [menuOpen])
 
-      // 浮层宿主：菜单打开期间在 body 末尾挂一个容器，并把按钮上解析后的主题变量搬过去。
+      // 浮层宿主：常驻 body，只创建不销毁（见文件顶部 MENU_HOST_ATTR 的事故说明）。
+      // 每次打开只把按钮上解析后的主题变量搬过去，关闭时什么都不删。
       useEffect(() => {
-        if (!menuOpen) {
-          setPortalHost(null)
-          return undefined
-        }
-        let host
+        if (!menuOpen) return
+        const host = menuHost()
+        if (!host) return
         try {
-          host = document.createElement('div')
-          host.className = 'mh-auto-portal'
-          host.setAttribute('data-mh-portal', '1')
           const seat = seatRef.current
           if (seat && typeof getComputedStyle === 'function') {
             const cs = getComputedStyle(seat)
@@ -2101,23 +2213,13 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
               if (value) host.style.setProperty(name, String(value).trim())
             }
           }
-          document.body.appendChild(host)
-        } catch {
-          host = undefined
-        }
-        setPortalHost(host ?? null)
-        return () => {
-          setPortalHost(null)
-          try {
-            host?.remove()
-          } catch {}
-        }
+        } catch {}
+        setPortalHost(host)
       }, [menuOpen])
 
       // 浮层定位：优先开在按钮上方，上方放不下再翻到下方；整块夹进视口，必要时限高内部滚动。
       // 不用 state 驱动（会多一轮渲染并闪烁），直接写 DOM；量不到就保持隐藏，绝不留在未知位置。
-      useLayoutEffect(() => {
-        if (!menuOpen) return
+      const placeMenu = () => {
         const menu = menuRef.current
         const seat = seatRef.current
         if (!menu || !seat) return
@@ -2161,6 +2263,11 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
             menu.style.visibility = 'visible'
           } catch {}
         }
+      }
+      useLayoutEffect(() => {
+        placeRef.current = placeMenu
+        if (!menuOpen) return
+        placeMenu()
       })
 
       // [@ 2026-10-24T01:50:00+08:00 | Auto开启锁定模型选择器,关闭才可手选 | 项目 | client.js#L520-L580]
@@ -2262,8 +2369,18 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
 
       if (!sessionId) return null
       const poolLabel = (pool) => pool?.label || pool?.name || ''
-      // 有 createPortal 就挂到 body 下；拿不到时退化为就地渲染，定位逻辑仍会把浮层夹进视口。
-      const portalize = (node) => (createPortal && portalHost ? createPortal(node, portalHost) : node)
+      // 有 createPortal 就挂到常驻宿主下；拿不到时退化为就地渲染，定位逻辑仍会把浮层夹进视口。
+      const portalize = (node) => {
+        const host = portalHost || menuHost()
+        return createPortal && host ? createPortal(node, host) : node
+      }
+      // 点击按钮不抢焦点：一旦编辑器失焦，宿主的输入卡片会收起（用户看到的「输入框闪退」），
+      // 我们自己也会被重挂载。preventDefault 只挡默认聚焦，click 仍然照常触发。
+      const keepFocus = (event) => {
+        try {
+          event.preventDefault()
+        } catch {}
+      }
       return h(
         'span',
         { className: 'mh-auto-wrap' },
@@ -2283,16 +2400,20 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                 : t('autoOffHint'),
             title: petSession ? t('autoForcedHint') : enabled ? t('autoOnHint') : t('autoOffHint'),
             disabled: busy,
+            onMouseDown: keepFocus,
             onClick: openMenu,
           },
           h('span', { className: 'mh-auto-dot' }),
           h('span', { className: 'mh-auto-label' }, t('autoLabel')),
         ),
         menuOpen
-          ? portalize(
+          ? h(
+              MenuBoundary,
+              null,
+              portalize(
               h(
                 'div',
-                { ref: menuRef, className: 'mh-auto-menu', role: 'menu', style: HIDDEN_MENU_STYLE },
+                { ref: menuRef, className: 'mh-auto-menu', role: 'menu', style: HIDDEN_MENU_STYLE, onMouseDown: keepFocus },
               h(
                 'div',
                 { className: 'mh-auto-menu-head' },
@@ -2305,11 +2426,15 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                   type: 'button',
                   className: 'mh-auto-item',
                   role: 'switch',
-                  'aria-checked': petSession ? 'true' : enabled ? 'true' : 'false',
-                  'aria-disabled': petSession ? 'true' : undefined,
-                  title: petSession ? t('autoMenuForcedHint') : t('autoMenuSwitchHint'),
-                  disabled: petSession || menuBusy,
-                  onClick: toggle,
+                  'aria-checked': enabled || petSession ? 'true' : 'false',
+                  'aria-disabled': petEnforce ? 'true' : undefined,
+                  title: petEnforce
+                    ? t('autoMenuForcedHint')
+                    : poolAuto
+                      ? t('autoMenuPoolAutoHint')
+                      : t('autoMenuSwitchHint'),
+                  disabled: petEnforce || menuBusy,
+                  onClick: petEnforce ? undefined : poolAuto ? clearPoolAuto : toggle,
                 },
                 h('span', { className: 'mh-auto-item-name' }, t('autoMenuSwitch')),
                 h(
@@ -2321,13 +2446,14 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                     {
                       className: 'mh-auto-switch',
                       'data-on': enabled || petSession ? '1' : '0',
-                      'data-forced': petSession ? '1' : '0',
+                      'data-forced': petEnforce ? '1' : '0',
                     },
                     h('span', { className: 'mh-auto-knob' }),
                   ),
                 ),
               ),
               petSession ? h('div', { className: 'mh-auto-empty' }, t('autoMenuForcedHint')) : null,
+              poolAuto && !petEnforce ? h('div', { className: 'mh-auto-empty' }, t('autoMenuPoolAutoHint')) : null,
               h('div', { className: 'mh-auto-menu-label' }, t('autoMenuPool')),
               h(
                 'button',
@@ -2376,7 +2502,8 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                 : null,
               h('div', { className: 'mh-auto-empty' }, t('autoMenuHint')),
               ),
-            )
+            ),
+          )
           : null,
       )
     }
