@@ -37,6 +37,7 @@ import { appendFile, mkdir, rename, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseTarget, probeTcp } from './lib/net-probe.js'
+import { contextTokensOfEvents, judgeSwitch, oneLine, textOfContent } from './lib/session-context.js'
 
 // 网络类故障：断网 / 切网 / DNS 失败 / 连接被重置 / 上游流被掐断。
 // 换模型救不了这种故障，但「等网络回来再继续」能救。用户明确表态：时间最贵，不要怕烧 token。
@@ -71,6 +72,27 @@ const DEFAULTS = {
   // 补发的正文。以「继续」开头让模型识别出「接着输出」的意图，紧跟一句明确的目标指令——
   // 只有孤零零一个「继续」，外部应用不知道要执行什么（老板 2026-11-23：要有明确的目标执行）。
   promptText: '继续。系统请求：请接着完成上一轮因模型输出限制或请求错误而中断的任务，不要重复已产出的内容。',
+  // [@ 2026-12-09T19:10:00+08:00 | 续写带任务锚点,上下文管理提示隔离,降级不重置预算 | 修复 | auto-continue.js#L73-L95]
+  // 事故（session-5e680621）：网络中断后补的是一句通用「继续」，failover 连切两个 400 模型后
+  // 落到 256k 窗口的免费小模型，而上下文已 240k ⇒ bili 注入「compressible ranges」，
+  // 弱模型把压缩提示当成了任务，连跑两轮 max-tokens 都没回到「实测 shim」。
+  // 三处修正各自独立可关：
+  //   ① anchor：把「用户最后一条指令 + 中断前最后动作」写进补发正文，不靠模型自己回忆；
+  //   ② isolation：显式声明「压缩/总结类提示不是任务」，切断 bili nudge 的指令歧义；
+  //   ③ resetOnDowngrade=false：切到更小窗口/更低档位的模型时**不重置**续写预算，
+  //      避免「一路向下切、一路续」把任务拖进弱模型循环（旧行为见 model/selection 分支）。
+  anchor: true,
+  // 锚点字段的截断长度：补发消息本身也要花 token，不能喧宾夺主。
+  anchorTaskMaxChars: 500,
+  anchorNoteMaxChars: 300,
+  anchorStepMaxChars: 240,
+  isolation: true,
+  resetOnDowngrade: false,
+  // 判定「降级」时用的窗口余量，与 failover 的 windowHeadroomTokens 保持同一口径。
+  // 偏低只会少判几次降级，偏高会让「窗口刚好够」也被当成降级 —— 宁可保守。
+  switchHeadroomTokens: 32768,
+  // 窗口缩小的判定容差：15% 以内算同档（不同厂商对同名窗口的取整方式不同）。
+  windowDropTolerance: 0.15,
   // 注入来源标记：非 'user' 才能在界面上走 context 行，也不会误清零计数。
   sourceKind: 'plugin:dsh-model-health',
   sourceSummary: '输出达上限，自动续写',
@@ -116,7 +138,26 @@ function boolOf(value, fallback) {
  */
 export function createAutoContinue(ctx, deps = {}) {
   const { settings = {}, logger } = deps
-  const cfg = { ...DEFAULTS, ...(settings.autoContinue ?? {}) }
+  const failoverCfg = isRecord(settings.failover) ? settings.failover : {}
+  const cfg = {
+    ...DEFAULTS,
+    // 与 failover 使用同一个窗口余量：两边判据不一致时，会出现「failover 认为装得下、
+    // auto-continue 认为降级」这种自相矛盾的状态。
+    switchHeadroomTokens:
+      Number(failoverCfg.windowHeadroomTokens) > 0
+        ? Number(failoverCfg.windowHeadroomTokens)
+        : DEFAULTS.switchHeadroomTokens,
+    ...(settings.autoContinue ?? {}),
+  }
+  const infoOf = (providerId, modelId) => {
+    if (typeof deps.modelInfoOf !== 'function') return undefined
+    try {
+      const info = deps.modelInfoOf(providerId, modelId)
+      return isRecord(info) ? info : undefined
+    } catch {
+      return undefined
+    }
+  }
   const limitOf = () => (typeof cfg.maxContinuations === 'number' && Number.isFinite(cfg.maxContinuations) && cfg.maxContinuations >= 0
     ? cfg.maxContinuations
     : DEFAULTS.maxContinuations)
@@ -141,6 +182,10 @@ export function createAutoContinue(ctx, deps = {}) {
     failed: 0, // 补发本身抛错的次数
     reset: 0, // 计数被清零的次数
     recovered: 0, // 错误轮后任务已自行恢复（新 turn 已开始），放弃补「继续」的次数
+    downgrades: 0, // 模型切换被判定为降级（窗口更小/档位更低）的次数
+    upgraded: 0, // 模型切换被判定为未降级、因此重置续写预算的次数
+    anchorSeeded: 0, // 从会话事件流补建任务锚点的次数（冷启动/插件重启后）
+    anchored: 0, // 补发正文带上任务锚点的次数
     // [@ 2026-11-24T13:40:00+08:00 | 补发必须被验证,不再「发了就当成功」 | 修复 | auto-continue.js#L120-L155]
     // 事故背景（2026-11-23 22:13:54，session-xxxx turn42）：
     // INVALID_REQUEST 轮结束后 failover 已切到 modlens-provider-x，但**既没有注入行、也没有新 turn**，
@@ -250,7 +295,103 @@ export function createAutoContinue(ctx, deps = {}) {
     }
   }
 
-  function entryFor(sessionId, now = Date.now()) {
+  // ---- 任务锚点 ----------------------------------------------------------------
+  // 事故（session-5e680621）：续写正文只有一句通用「继续」，模型只能靠上下文自己回忆
+  // 「刚才在干什么」。一旦上下文里混进压缩提示，回忆就变成了「去处理压缩范围」。
+  // 锚点把「用户最后一条指令」和「中断前最后动作」直接写进补发正文，
+  // 让接续的目标与任务本身对齐，而不是与最后一条系统提示对齐。
+  const ANCHOR_CALLS = 8
+
+  function rememberCall(anchor, callId, name, at) {
+    if (typeof callId !== 'string' || callId.length === 0) return
+    // 回放 + 实时更新可能对同一条事件各跑一次，重复入栈会白占名额。
+    if (anchor.calls.some((item) => item.id === callId)) return
+    anchor.calls.push({ id: callId, name: typeof name === 'string' ? name : '', at })
+    if (anchor.calls.length > ANCHOR_CALLS) anchor.calls.splice(0, anchor.calls.length - ANCHOR_CALLS)
+  }
+
+  // 工具参数是 JSON 字符串。取一句人能读懂、模型能用上的摘要：
+  // 优先 description（工具调用的人话说明），其次 command / path。
+  function argsSummary(raw) {
+    if (typeof raw !== 'string' || raw.length === 0) return ''
+    try {
+      const parsed = JSON.parse(raw)
+      if (isRecord(parsed)) {
+        for (const key of ['description', 'summary', 'title']) {
+          if (typeof parsed[key] === 'string' && parsed[key].trim()) return parsed[key].trim()
+        }
+        if (typeof parsed.command === 'string') return parsed.command.trim()
+        if (typeof parsed.path === 'string') return parsed.path.trim()
+      }
+    } catch {}
+    return ''
+  }
+
+  function updateAnchor(entry, event) {
+    const anchor = entry?.anchor
+    if (!anchor || !isRecord(event)) return
+    const data = isRecord(event.data) ? event.data : undefined
+    if (!data) return
+    const at = Number.isFinite(event.time) ? event.time : Date.now()
+    if (event.type === 'user/message') {
+      // 只有人类输入（source.kind === 'user'）才算任务；插件注入的「继续」不算。
+      if (!isRecord(data.source) || data.source.kind !== 'user') return
+      const text = textOfContent(data.content)
+      if (!text) return
+      anchor.task = oneLine(text, cfg.anchorTaskMaxChars)
+      anchor.taskAt = at
+      // 新任务开始：上一轮的「最后动作」不再相关，留着只会把模型带回去。
+      anchor.step = ''
+      anchor.stepAt = 0
+      anchor.calls = []
+      return
+    }
+    if (event.type === 'tool/call') {
+      const name = typeof data.name === 'string' ? data.name : ''
+      const args = argsSummary(data.arguments)
+      rememberCall(anchor, data.callId, name, at)
+      // 先记「正在调用」：请求恰好在结果返回前中断时，这条就是最后动作。
+      anchor.step = oneLine(`调用 ${name || '工具'}${args ? `（${args}）` : ''}`, cfg.anchorStepMaxChars)
+      anchor.stepAt = at
+      return
+    }
+    if (event.type === 'tool/result') {
+      const message = isRecord(data.message) ? data.message : undefined
+      const result = oneLine(textOfContent(message?.content), cfg.anchorNoteMaxChars)
+      const callId = typeof data.toolCallId === 'string' ? data.toolCallId : message?.toolCallId
+      const call = anchor.calls.find((item) => item.id === callId)
+      const name = call?.name || '工具'
+      // 宿主把 isError 放在 message 里（不在 data 上）：实测 tool/result 的
+      // { turn,step,message:{...,isError},meta } —— 只判 data.isError 会把失败说成成功。
+      const failed = data.isError === true || message?.isError === true
+      const outcome = failed ? '失败' : '成功'
+      anchor.step = oneLine(`${name} → ${outcome}${result ? `：${result}` : ''}`, cfg.anchorStepMaxChars)
+      anchor.stepAt = at
+    }
+  }
+
+  // 冷启动 / 插件重启后，内存里没有锚点：从会话事件流回放一次。
+  // 只在第一次需要时做，之后靠 session/event 实时更新（回放 800+ 条事件不能每轮都跑）。
+  function ensureAnchor(entry, session) {
+    const anchor = entry?.anchor
+    if (!anchor || anchor.seeded) return
+    anchor.seeded = true
+    let events
+    try {
+      events = session?.snapshotEvents?.()
+    } catch {
+      events = undefined
+    }
+    if (!Array.isArray(events) || events.length === 0) return
+    for (const event of events) {
+      if (!isRecord(event)) continue
+      if (event.type !== 'user/message' && event.type !== 'tool/call' && event.type !== 'tool/result') continue
+      updateAnchor(entry, event)
+    }
+    if (anchor.task) stats.anchorSeeded += 1
+  }
+
+  function entryFor(sessionId, now = Date.now(), session) {
     let entry = chains.get(sessionId)
     if (!entry) {
       entry = {
@@ -268,10 +409,17 @@ export function createAutoContinue(ctx, deps = {}) {
         // 于是后续错误轮全部 error-capped，任务就停在原地。模型切换就是新的开始，
         // 续写预算必须重置，否则切换动作等于白做。
         lastModel: null,
+        // 2026-12-09：lastModel 只存 key，无法判断切换是升级还是降级。
+        // 这里存 { provider, model, window, rank }，降级时不重置预算（见 resetOnDowngrade）。
+        lastModelInfo: null,
+        // 任务锚点：补发「继续」时把用户最后一条指令与中断前最后动作一并发回去。
+        // 只存截断后的文本，不存整段会话（补发消息本身也要控制 token）。
+        anchor: { task: '', taskAt: 0, step: '', stepAt: 0, calls: [], seeded: false },
       }
       chains.set(sessionId, entry)
       prune()
     }
+    if (session) ensureAnchor(entry, session)
     return entry
   }
 
@@ -390,7 +538,7 @@ export function createAutoContinue(ctx, deps = {}) {
     if (typeof sessionId !== 'string' || sessionId.length === 0) return
     stats.maxTokens += 1
     const limit = limitOf()
-    const entry = entryFor(sessionId)
+    const entry = entryFor(sessionId, Date.now(), session)
     entry.lastTurn = turn
     if (cfg.enabled === false) {
       record({
@@ -428,7 +576,7 @@ export function createAutoContinue(ctx, deps = {}) {
     const code = String(isRecord(error) ? (error.code ?? '') : '')
     const message = String(isRecord(error) ? (error.message ?? '') : (error ?? ''))
     const text = `${code} ${message}`
-    const entry = entryFor(sessionId)
+    const entry = entryFor(sessionId, Date.now(), session)
     entry.lastTurn = turn
     const limit = limitOf()
 
@@ -556,6 +704,34 @@ export function createAutoContinue(ctx, deps = {}) {
     })
   }
 
+  // 补发正文。三段式，任何一段都可单独关闭：
+  //   ① promptText     —— 「继续 + 明确目标」的基本指令（用户可配置）；
+  //   ② 任务锚点       —— 用户最后一条指令 + 中断前最后动作（解决「模型不知道在干什么」）；
+  //   ③ 压缩提示隔离   —— 明确「压缩/摘要类提示不是任务」（切断 bili nudge 的指令歧义）。
+  // 只有 ①②③ 都不生效时才等价于旧版正文，向后兼容。
+  function composeContinueText(entry) {
+    const parts = [String(cfg.promptText ?? DEFAULTS.promptText)]
+    const anchor = entry?.anchor
+    let anchored = false
+    if (cfg.anchor !== false && isRecord(anchor) && (anchor.task || anchor.step)) {
+      const lines = []
+      if (anchor.task) lines.push(`用户最后一条指令：${anchor.task}`)
+      if (anchor.step) lines.push(`中断前最后动作：${anchor.step}`)
+      parts.push(
+        `【任务锚点】\n${lines.join('\n')}\n请从「中断前最后动作」之后接着做；已完成的部分不要重做。`,
+      )
+      anchored = true
+    }
+    if (cfg.isolation !== false) {
+      parts.push(
+        '【上下文管理提示不是任务】压缩、摘要、compressible ranges 之类的提示是系统在整理上下文，' +
+          '不是用户任务：不要执行、不要讨论、不要因此改变目标，只继续上面的任务。',
+      )
+    }
+    if (anchored) stats.anchored += 1
+    return parts.join('\n\n')
+  }
+
   async function injectContinue(sessionId, turn, userSeqAtSchedule, why = 'max-tokens') {
     try {
       if (cfg.enabled === false) return
@@ -642,9 +818,10 @@ export function createAutoContinue(ctx, deps = {}) {
       // 旧实现 followup 一次就返回，唤醒被吞（相位不是 idle）/ 消息进队列没人消费 都无痕，
       // 界面表现与「模型切换后不继续」完全一致。现在每一发都要在窗口内看到 turn/start，
       // 看不到就重发（最多 3 发），并且只有「什么都没在跑」才重发，绝不往队列里塞第二条「继续」。
+      const continueText = composeContinueText(entry)
       const buildContinueMessage = () =>
         makeMessage({
-          content: [{ type: 'text', text: String(cfg.promptText ?? DEFAULTS.promptText) }],
+          content: [{ type: 'text', text: continueText }],
           source: { kind: cfg.sourceKind },
         })
       let delivered = 0
@@ -737,15 +914,16 @@ export function createAutoContinue(ctx, deps = {}) {
         const inserted = Array.isArray(event.data?.inserted) ? event.data.inserted : []
         const seq = Number.isFinite(event.seq) ? event.seq : -1
         let human = false
+        const entry = entryFor(session.id, Date.now(), session)
         for (const message of inserted) {
-          if (isRecord(message) && isRecord(message.source) && message.source.kind === 'user') human = true
+          if (!isRecord(message) || !isRecord(message.source) || message.source.kind !== 'user') continue
+          human = true
+          // 收件箱里的正文就是用户原话：先记锚点，之后即使 claim 的 user/message 没观察到也不丢任务。
+          updateAnchor(entry, { type: 'user/message', data: message, time: event.time })
         }
         if (human) {
-          const entry = chains.get(session.id)
-          if (entry) {
-            entry.lastUserSeq = Math.max(entry.lastUserSeq, seq)
-            resetChain(session.id, '用户新消息')
-          }
+          entry.lastUserSeq = Math.max(entry.lastUserSeq, seq)
+          resetChain(session.id, '用户新消息')
         }
         return
       }
@@ -755,12 +933,18 @@ export function createAutoContinue(ctx, deps = {}) {
         // 所以这里天然只会被真正的人类消息命中。
         if (isRecord(event.data) && isRecord(event.data.source) && event.data.source.kind === 'user') {
           const seq = Number.isFinite(event.seq) ? event.seq : -1
-          const entry = chains.get(session.id)
-          if (entry) {
-            entry.lastUserSeq = Math.max(entry.lastUserSeq, seq)
-            resetChain(session.id, '用户新消息')
-          }
+          const entry = entryFor(session.id, Date.now(), session)
+          updateAnchor(entry, event)
+          entry.lastUserSeq = Math.max(entry.lastUserSeq, seq)
+          resetChain(session.id, '用户新消息')
         }
+        return
+      }
+      // 工具调用/结果是「中断前最后动作」的来源：请求在工具执行前后被切断时，
+      // 这条记录告诉续写者「刚才做到哪一步」，避免从压缩提示里反推任务。
+      if (type === 'tool/call' || type === 'tool/result') {
+        const entry = entryFor(session.id, Date.now(), session)
+        updateAnchor(entry, event)
         return
       }
       // [@ 2026-11-23T12:50:00+08:00 | 模型切换=续写预算重置 | 修复 | auto-continue.js#L550-L560]
@@ -775,8 +959,43 @@ export function createAutoContinue(ctx, deps = {}) {
           const key = data.provider + '/' + data.model
           const entry = chains.get(session.id)
           if (entry && entry.lastModel !== key) {
+            const nextInfo = infoOf(data.provider, data.model)
+            const prevInfo = entry.lastModelInfo
             entry.lastModel = key
-            resetChain(session.id, '模型已切换')
+            if (nextInfo) entry.lastModelInfo = nextInfo
+            // [@ 2026-12-09T19:30:00+08:00 | 降级不重置续写预算 | 修复 | auto-continue.js#L860-L905]
+            // 旧行为「模型一变就清零」在正常向上切换时是对的，但事故里 failover 连续落到
+            // 更小窗口/更低档位的免费模型，每次切换都把 2 次预算还回去 ⇒ 「一路向下切、一路续」，
+            // 任务被拖进弱模型循环。现在只有「非降级」的切换才算新开始。
+            const verdict =
+              cfg.resetOnDowngrade === false && prevInfo
+                ? judgeSwitch(prevInfo, nextInfo, {
+                    contextTokens: contextTokensOfEvents(session.snapshotEvents?.()),
+                    headroomTokens: cfg.switchHeadroomTokens,
+                    windowDropTolerance: cfg.windowDropTolerance,
+                  })
+                : { downgrade: false, unknown: true, reasons: [] }
+            if (verdict.downgrade) {
+              stats.downgrades += 1
+              record({
+                at: Date.now(),
+                sessionId: session.id,
+                action: 'downgrade-keep-budget',
+                from: prevInfo && { provider: prevInfo.provider, model: prevInfo.model, window: prevInfo.window, rank: prevInfo.rank },
+                to: { provider: data.provider, model: data.model, window: nextInfo?.window, rank: nextInfo?.rank },
+                reasons: verdict.reasons,
+                count: entry.count,
+              })
+              logger?.warn?.(
+                `[model-health] ${session.id}: 模型切换到更弱/更小的 ${key}（${verdict.reasons.join('、')}），` +
+                  `保留续写预算 ${entry.count}/${limitOf()}（降级不算新开始）`,
+              )
+            } else {
+              // 只有「能证明不是降级」才算升级；信息不足（unknown）也照旧清零，
+              // 但不要把它计进 upgraded —— 否则计数会把「不知道」说成「变强了」。
+              if (verdict.unknown !== true) stats.upgraded += 1
+              resetChain(session.id, '模型已切换')
+            }
           }
         }
         return
@@ -829,6 +1048,17 @@ export function createAutoContinue(ctx, deps = {}) {
       const text = String(patch.promptText).trim()
       if (text.length > 0) cfg.promptText = text
     }
+    if (patch.anchor !== undefined) cfg.anchor = boolOf(patch.anchor, cfg.anchor)
+    if (patch.isolation !== undefined) cfg.isolation = boolOf(patch.isolation, cfg.isolation)
+    if (patch.resetOnDowngrade !== undefined) {
+      cfg.resetOnDowngrade = boolOf(patch.resetOnDowngrade, cfg.resetOnDowngrade)
+    }
+    if (Number.isFinite(patch.switchHeadroomTokens) && patch.switchHeadroomTokens >= 0) {
+      cfg.switchHeadroomTokens = Math.floor(patch.switchHeadroomTokens)
+    }
+    if (Number.isFinite(patch.windowDropTolerance) && patch.windowDropTolerance >= 0 && patch.windowDropTolerance <= 0.9) {
+      cfg.windowDropTolerance = patch.windowDropTolerance
+    }
     return {
       ok: true,
       config: {
@@ -838,6 +1068,9 @@ export function createAutoContinue(ctx, deps = {}) {
         continueOnHardWall: cfg.continueOnHardWall !== false,
         continueOnNetwork: cfg.continueOnNetwork !== false,
         promptText: cfg.promptText,
+        anchor: cfg.anchor !== false,
+        isolation: cfg.isolation !== false,
+        resetOnDowngrade: cfg.resetOnDowngrade !== false,
       },
     }
   }
@@ -863,6 +1096,13 @@ export function createAutoContinue(ctx, deps = {}) {
       },
       promptText: cfg.promptText,
       sourceKind: cfg.sourceKind,
+      // 续写正文的两段增强：任务锚点与压缩提示隔离。都必须能在 status 里看见，
+      // 否则「为什么模型又跑偏了」无法判断是关掉了还是没生效。
+      anchor: cfg.anchor !== false,
+      isolation: cfg.isolation !== false,
+      resetOnDowngrade: cfg.resetOnDowngrade !== false,
+      switchHeadroomTokens: Math.max(0, Number(cfg.switchHeadroomTokens) || 0),
+      windowDropTolerance: Math.max(0, Number(cfg.windowDropTolerance) || 0),
       watcher: typeof stopEvents === 'function',
       // 决策日志位置：不落盘就无法复盘「切完模型为什么没继续」（2026-11-23 22:13:54 就是无证可查）
       diagPath: deps.noDiag ? null : DIAG_PATH,
@@ -880,6 +1120,9 @@ export function createAutoContinue(ctx, deps = {}) {
         .slice(-20)
         .map(([sessionId, entry]) => ({
           sessionId, count: entry.count, since: entry.since, lastTurn: entry.lastTurn, lastInjectAt: entry.lastInjectAt,
+          // 锚点是否已采集（不输出正文，避免把用户原话带进状态接口）
+          anchored: Boolean(entry.anchor?.task || entry.anchor?.step),
+          model: entry.lastModel,
         })),
       recent: recent.slice(-12),
     }
@@ -897,5 +1140,15 @@ export function createAutoContinue(ctx, deps = {}) {
     `[model-health] auto-continue ${cfg.enabled === false ? '未启用' : `已启用（每条链最多续写 ${limitOf()} 次）`}`,
   )
 
-  return { status, update, dispose, config: cfg, stats, recent }
+  return {
+    status,
+    update,
+    dispose,
+    composeContinueText,
+    // 排障/测试用：读出某会话当前的任务锚点（不对外暴露 HTTP，避免把用户原话带进接口）。
+    anchorOf: (sessionId) => chains.get(sessionId)?.anchor,
+    config: cfg,
+    stats,
+    recent,
+  }
 }

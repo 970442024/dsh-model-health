@@ -1,6 +1,7 @@
 import { appendFile, mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
+import { contextTokensOfEvents, headroomFloor } from './lib/session-context.js'
 
 // [@ 2026-10-22T02:42:00+08:00 | 模型故障自动切换,failover,agent/request-error,冷却熔断 | 项目 | failover.js#L1-L480 | 关联:index.js#L55,ex-_deepseek-ai_dsh-agent-loop_lib_index.js#L1136-L1146,ex-_deepseek-ai_dsh-llm-retry_lib_index.js#L151-L184]
 // 模型故障自动切换（failover）。
@@ -145,6 +146,16 @@ const DEFAULTS = {
   autoMaxSwitchesPerTurn: 6,
   cooldownMs: 120_000, // 限流/超时等一般故障的冷却
   quotaCooldownMs: 900_000, // 额度耗尽的冷却（额度不会几十秒就回来）
+  // [@ 2026-12-09T19:40:00+08:00 | 换模型必须装得下当前上下文,优先付费候选 | 修复 | failover.js#L150-L162]
+  // 事故（session-5e680621）：上下文已 240k，连续切换后落到 256k 窗口的免费小模型，
+  // billion-context 立即注入「compressible ranges」压缩提示，弱模型把它当成任务，任务跑偏两轮。
+  // 换模型的目的是「让任务继续」，不是「把请求塞进另一个装不下的坑」：
+  //   windowHeadroomTokens = 候选窗口下限在当前上下文之上的余量（贴着上限会立刻触发压缩 nudge）；
+  //   preferPaidModels     = 当前不是免费模型时，只要存在付费/未知候选，就不选免费候选；
+  //   maxWindowChecks      = 目录里没有窗口信息的候选，落地前最多核验几次（resolveModelInfo 有缓存）。
+  windowHeadroomTokens: 32768,
+  preferPaidModels: true,
+  maxWindowChecks: 3,
   // [@ 2026-11-05T22:08:00+08:00 | 连续失败几次就从选择器移除 | 项目 | failover.js#L141-L148 | 关联:failover.js#L540-L575]
   // 用户要求：运行中连续几次不通就自动移除，等下次探测连通再自动加回来。
   // 3 次是折中——偶发网络抖动不该让一个好模型消失，但一直撞墙的必须让位。
@@ -287,6 +298,13 @@ export function createFailover(ctx, deps = {}) {
     reviewCircuitSkipped: 0, // 熔断期间直接拒绝、没有再打模型的次数
     appliedByController: 0, // 通过 sessionController 正式落地的次数（首选路径）
     appliedByWaterfall: 0, // 只能在 agent/request 里兜底的次数（降级路径）
+    // 换模型时的「装不装得下」与质量下限（2026-12-09 事故新增，排障时先看这四个）
+    windowFiltered: 0, // 因窗口 < 上下文+余量 被排除的候选数
+    windowChecked: 0, // 落地前额外核验窗口的次数（目录没给窗口的候选）
+    windowGap: 0, // 有上下文读数、但没有候选装得下而放弃切换的次数
+    windowTightPicks: 0, // 只找到「刚好装得下、没有余量」的候选而被迫选它的次数（会在压缩边缘）
+    paidPreferred: 0, // 因为有付费候选而排除免费候选的次数
+    degradedPicks: 0, // 最终候选的强弱档位低于当前模型的次数（可用性优先时的兜底）
     startedAt: Date.now(),
     recent: [],
   }
@@ -598,6 +616,120 @@ export function createFailover(ctx, deps = {}) {
     return need
   }
 
+  // ---- 当前上下文大小：换模型必须装得下 ----
+  // 读数来自 assistant/message 的 usage（宿主自己落的数），见 lib/session-context.js。
+  // 缓存 15s：上下文只会缓慢增长，余量（windowHeadroomTokens）覆盖这点增量；
+  // 失败处理热路径要 fresh=true，拿最新一次成功请求的实测值。
+  const contextReadings = new Map() // sessionId -> { at, tokens }
+  const CONTEXT_READING_TTL_MS = 15_000
+  function rememberReading(sessionId, tokens) {
+    if (!(tokens > 0)) return 0
+    contextReadings.set(sessionId, { at: Date.now(), tokens })
+    if (contextReadings.size > 400) {
+      const oldest = contextReadings.keys().next().value
+      if (oldest !== undefined) contextReadings.delete(oldest)
+    }
+    return tokens
+  }
+  function sessionRecordOf(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+    try {
+      return ctx.sessions?.get?.(sessionId)
+    } catch {
+      return undefined
+    }
+  }
+  // 只读会话事件，不写任何东西。agent 拿不到时退回 ctx.sessions：
+  // 该服务在某些宿主版本上返回 Promise，这条路径不能 await（调用点是同步的 pick 选项），
+  // 所以「异步取回来就补进缓存」，本次返回缓存值（冷启动时是 0，下次就有读数）。
+  function sessionOf(agentOrSessionId) {
+    const agent = typeof agentOrSessionId === 'string' ? undefined : agentOrSessionId
+    const sessionId = typeof agentOrSessionId === 'string' ? agentOrSessionId : agent?.session?.id
+    if (agent?.session && typeof agent.session.snapshotEvents === 'function') {
+      return { sessionId, session: agent.session }
+    }
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return { sessionId: undefined, session: undefined }
+    let record
+    try {
+      record = sessionRecordOf(sessionId)
+    } catch {
+      record = undefined
+    }
+    if (record && typeof record.then === 'function') {
+      record
+        .then((value) => {
+          const session =
+            typeof value?.snapshotEvents === 'function' ? value : value?.agent?.session ?? value?.session
+          const tokens = contextTokensOfEvents(session?.snapshotEvents?.())
+          rememberReading(sessionId, tokens)
+        })
+        .catch(() => {})
+      return { sessionId, session: undefined }
+    }
+    const session =
+      typeof record?.snapshotEvents === 'function' ? record : record?.agent?.session ?? record?.session
+    return { sessionId, session }
+  }
+  function readContextTokens(agentOrSessionId, options = {}) {
+    const { sessionId, session } = sessionOf(agentOrSessionId)
+    if (!sessionId) return 0
+    const cached = contextReadings.get(sessionId)
+    if (options.fresh !== true && cached && Date.now() - cached.at < CONTEXT_READING_TTL_MS) return cached.tokens
+    let events
+    try {
+      events = session?.snapshotEvents?.()
+    } catch {
+      events = undefined
+    }
+    const tokens = contextTokensOfEvents(events)
+    if (tokens > 0) return rememberReading(sessionId, tokens)
+    return cached?.tokens ?? 0
+  }
+
+  // 目录没给窗口的候选，落地前问一次本地模型信息（resolveModelInfo 在 supportedEfforts
+  // 里已经是热路径调用，且有缓存）。拿不到就保持「未知」，不因为查不到就否掉一个候选。
+  async function resolveWindowOf(route) {
+    if (!route || typeof route !== 'object') return undefined
+    const known = windowTokensOf(route.provider, route.model)
+    if (known !== undefined) return known
+    if (typeof ctx.llm?.resolveModelInfo !== 'function') return undefined
+    try {
+      const info = await ctx.llm.resolveModelInfo(route.provider, route.model)
+      const win = Number(info?.context?.contextWindow ?? info?.contextWindow ?? info?.maxContextTokens) || 0
+      if (win > 0) {
+        learnWindow(route.provider, route.model, win)
+        return win
+      }
+    } catch {
+      // 拿不到窗口不是错误：候选仍可用，只是无法证明它装不下
+    }
+    return undefined
+  }
+
+  // 给 auto-continue 用：判断一次切换是「降级」还是「同档/升级」需要窗口与档位。
+  // 这里返回的是本地知识（目录/学习到的窗口 + lib/rank.js 的档位），不发网络请求。
+  // 窗口优先取 learnWindow 学到的真值；没有就退回 rankOf 的 contextWindow
+  // （scoreModel 直接从目录模型对象里读），并把结果记进窗口表，供 pick 复用。
+  function routeInfoOf(providerId, modelId) {
+    const rank = typeof deps.rankOf === 'function' ? deps.rankOf(providerId, modelId) : undefined
+    let win = windowTokensOf(providerId, modelId)
+    if (win === undefined) {
+      const fromCatalog = Number(rank?.contextWindow) || 0
+      if (fromCatalog > 0) {
+        learnWindow(providerId, modelId, fromCatalog)
+        win = fromCatalog
+      }
+    }
+    return {
+      provider: providerId,
+      model: modelId,
+      window: win ?? 0,
+      rank: Number(rank?.rank) || 0,
+      tier: rank?.tier,
+      free: rank ? rank.free === true : undefined,
+    }
+  }
+
   function cooling(key) {
     const hit = cooldowns.get(key)
     if (!hit) return false
@@ -790,8 +922,17 @@ export function createFailover(ctx, deps = {}) {
     const includeCurrent = options.includeCurrent === true
     // 凭证类错误：同厂商换模型没有意义（共用 key），只在别的厂商里找
     const otherProvidersOnly = options.otherProvidersOnly === true
-    // 窗口类故障：只挑装得下的模型（见 windowTokensOf）
+    // 窗口类故障：只挑装得下的模型（见 windowTokensOf）；
+    // 2026-12-09 起，普通故障也会带上「当前上下文 + 余量」作为下限（见 readContextTokens/headroomFloor）。
+    // 两个门槛必须分开：
+    //   minWindow  = 上下文 + 输出余量（**偏好**：贴着上限会立刻触发压缩提示）
+    //   hardWindow = 上下文本身（**硬条件**：装不下这次请求必然失败）
+    // 只给 minWindow 时按旧语义当成硬条件（向后兼容）。
     const minWindow = Number(options.minWindow) || 0
+    const hardWindow = Number(options.hardWindow) > 0 ? Number(options.hardWindow) : minWindow
+    // 只因为「贴着窗口」被排除的候选：一个都不剩时用它兜底（总比原地不动强）。
+    const tight = []
+    let windowBlocked = false
     // 池限制：`pool` 是通用名，`petPool` 保留为旧调用点/旧测试的别名。
     // undefined = 不限；Set = 只允许集合内成员（空 Set ⇒ 一个候选都没有）。
     const pool = options.pool !== undefined ? options.pool : options.petPool
@@ -821,17 +962,54 @@ export function createFailover(ctx, deps = {}) {
         if (excludeRe.some((re) => re.test(model.id))) continue
         if (cooling(`${provider.id}${SEP}${model.id}`)) continue
         const win = windowTokensOf(provider.id, model)
-        // 已知装不下的绝不再送进同一个坑——换模型对「装不下」毫无意义
-        if (minWindow > 0 && win !== undefined && win < minWindow) continue
-        out.push({ provider: provider.id, model: model.id, win })
+        // 硬条件：已知装不下当前上下文 ⇒ 换过去也是失败，绝不选。
+        if (hardWindow > 0 && win !== undefined && win < hardWindow) {
+          stats.windowFiltered += 1
+          windowBlocked = true
+          continue
+        }
+        // 偏好条件：装得下但贴着上限（会被压缩提示盯上）⇒ 先不用，留作兜底。
+        if (minWindow > 0 && win !== undefined && win < minWindow) {
+          tight.push({ provider: provider.id, model: model.id, win, free: undefined, rank: undefined })
+          windowBlocked = true
+          continue
+        }
+        const meta = rankOf ? rankOf(provider.id, model.id) : undefined
+        const free = meta ? meta.free === true : /:free$/i.test(String(model.id))
+        out.push({ provider: provider.id, model: model.id, win, free, rank: meta?.rank })
       }
     }
-    if (out.length === 0) return undefined
+    if (out.length === 0) {
+      // 没有「宽松装得下」的候选：如果有「刚好装得下」的，选窗口最大的那个当最后手段。
+      // 这既不会把请求塞进装不下的模型，也不会因为余量不够就让任务原地卡死。
+      // 事故教训是「选了个更小的坑」，不是「绝不允许贴着窗口」。
+      if (tight.length > 0) {
+        tight.sort((a, b) => b.win - a.win)
+        stats.windowTightPicks += 1
+        return { provider: tight[0].provider, model: tight[0].model }
+      }
+      if (windowBlocked) stats.windowGap += 1
+      return undefined
+    }
     // 有「已知装得下」的候选就只在它们里挑；全未知才退而求其次碰运气
     // （碰错了也没关系：下一次窗口故障会把它的窗口教给 windows 表）
     if (minWindow > 0) {
       const known = out.filter((r) => r.win !== undefined)
       if (known.length > 0) out = known
+    }
+    // 付费优先：当前模型不是免费时，只要还有付费/未知候选，就不选免费模型。
+    // 事故里的落点正是免费小模型（rank 1 / 256k）；「能用」和「能把任务做完」是两件事。
+    const preferPaid = options.preferPaid !== false && cfg.preferPaidModels !== false
+    if (preferPaid) {
+      const currentMeta = rankOf ? rankOf(current.provider, current.model) : undefined
+      const currentFree = currentMeta ? currentMeta.free === true : /:free$/i.test(String(current.model))
+      if (currentFree !== true) {
+        const paid = out.filter((row) => row.free !== true)
+        if (paid.length > 0 && paid.length < out.length) {
+          stats.paidPreferred += 1
+          out = paid
+        }
+      }
     }
     // 档位闸：一个旗舰模型因为限流挂掉时，不该被换成 nano/免费小模型 —— 那会让
     // 工具调用能力和上下文处理能力同时下降，任务表面上「继续了」实际做不动。
@@ -851,7 +1029,40 @@ export function createFailover(ctx, deps = {}) {
       }
     }
     out.sort((a, b) => score(b, current, latencyOf) - score(a, current, latencyOf))
-    return { provider: out[0].provider, model: out[0].model }
+    // 落地前核验：目录没给窗口的候选，问一次本地模型信息（有缓存），装不下就换下一个。
+    // 最多核验 maxWindowChecks 次 —— 失败处理是热路径，不能被串行查询拖成几秒钟。
+    // 「查不到窗口」不等于「装不下」：保持原样放行，让下一次窗口故障把真窗口教给 windows 表。
+    const maxChecks = Math.max(0, Number(cfg.maxWindowChecks) || 0)
+    let checks = 0
+    for (const row of out) {
+      if (minWindow > 0 && row.win === undefined && checks < maxChecks) {
+        checks += 1
+        stats.windowChecked += 1
+        const win = await resolveWindowOf(row)
+        if (win !== undefined) {
+          row.win = win
+          if (win < minWindow) {
+            stats.windowFiltered += 1
+            continue
+          }
+        }
+      }
+      // 降到更低档位也要留痕：可用性优先是对的，但「为什么这次变弱了」必须能查。
+      const currentRank = rankOf ? rankOf(current.provider, current.model)?.rank : undefined
+      const pickedRank = row.rank ?? (rankOf ? rankOf(row.provider, row.model)?.rank : undefined)
+      if (
+        Number.isFinite(currentRank) &&
+        currentRank > 0 &&
+        Number.isFinite(pickedRank) &&
+        pickedRank > 0 &&
+        pickedRank < currentRank
+      ) {
+        stats.degradedPicks += 1
+      }
+      return { provider: row.provider, model: row.model }
+    }
+    if (out.length > 0) stats.windowGap += 1
+    return undefined
   }
 
   function budgetLeft(sessionId, turn, auto) {
@@ -1213,12 +1424,20 @@ export function createFailover(ctx, deps = {}) {
     }
 
     // 窗口类故障：带上「至少要多大窗口」，别把请求再塞进装不下的模型
-    const minWindow = code === 'CONTEXT_WINDOW_EXCEEDED' ? windowNeedOf(route, failure, failure?.cause) : 0
+    const failureWindow = code === 'CONTEXT_WINDOW_EXCEEDED' ? windowNeedOf(route, failure, failure?.cause) : 0
+    // 任何切换都必须装得下「当前上下文 + 输出余量」。
+    // 2026-12-09 事故：只按「当前模型报错」换模型，把 240k 上下文塞进 256k 窗口的免费小模型，
+    // billion-context 立刻注入压缩提示，弱模型把提示当任务，两轮 max-tokens 全跑偏。
+    // hardWindow = 装不下的硬条件（选了也必然失败）；minWindow = 带余量的偏好条件。
+    const contextTokens = readContextTokens(payload?.agent ?? sessionId, { fresh: true })
+    const hardWindow = Math.max(contextTokens, failureWindow)
+    const minWindow = headroomFloor(hardWindow, cfg.windowHeadroomTokens) || failureWindow
     // 厂商级故障升级：同一厂商连续失败到阈值后，只往别的厂商找。
     // （判定与预算退还已在上方完成，这里只负责把它传给 pick）
     const next_ = await pick(route, {
       otherProvidersOnly: CREDENTIAL_CODES.has(code) || providerLevel,
       minWindow,
+      hardWindow,
       // 受池限制的会话换模型同样只在池内换（pet 池只是其中一个池名）
       ...poolOptionsOf(payload?.agent),
     })
@@ -1472,7 +1691,15 @@ export function createFailover(ctx, deps = {}) {
       if (fresh && sameRoute(resolved, fresh)) return ret(resolved)
       // 用户手选过（已确证的那条）、且会话仍指向它：Auto 不抢。这就是「手动优先，自动兜底」。
       if (state?.userRoute && sameRoute(resolved, state.userRoute)) return ret(resolved)
-      const best = await pick(resolved, { includeCurrent: true, petPool })
+      const autoContext = readContextTokens(agent)
+      const best = await pick(resolved, {
+        includeCurrent: true,
+        petPool,
+        // Auto 的落点同样要装得下当前上下文：Auto 是「挑一个能干活的最优」，
+        // 不是「挑一个还能回话的」。装不下只会立刻触发上下文压缩提示。
+        minWindow: headroomFloor(autoContext, cfg.windowHeadroomTokens),
+        hardWindow: autoContext,
+      })
       if (best) {
         const effort = await alignEffort(resolved, best)
         const state = autoEntry
@@ -1518,7 +1745,12 @@ export function createFailover(ctx, deps = {}) {
     const preemptAllowed = cfg.preemptOnFirstRequest === true || lastEffective !== undefined || routeKnownBad
     const coolingNow = cooling(`${resolved.provider}${SEP}${resolved.model}`)
     if (preemptAllowed && (coolingNow || routeKnownBad) && budgetLeft(sessionId, turn, auto)) {
-      const pick_ = await pick(resolved, { petPool })
+      const preemptContext = readContextTokens(agent)
+      const pick_ = await pick(resolved, {
+        petPool,
+        minWindow: headroomFloor(preemptContext, cfg.windowHeadroomTokens),
+        hardWindow: preemptContext,
+      })
       if (pick_) {
         spend(sessionId, turn)
         const effort = await alignEffort(resolved, pick_)
@@ -1940,8 +2172,14 @@ export function createFailover(ctx, deps = {}) {
                   note({ kind: 'provider-escalation', provider: current.provider, code })
                   logger?.warn?.(`[model-health] ${current.provider} 连续失败（finish chunk），判定厂商级故障 → 强制跨厂商切换`)
                 }
+                const failNeed = code === 'CONTEXT_WINDOW_EXCEEDED' ? windowNeedOf(current, failure) : 0
+                const contextTokens = readContextTokens(sessionId ?? request?.sessionId, { fresh: true })
+                const hardWindow = Math.max(contextTokens, failNeed)
                 const target = await pick(current, {
                   otherProvidersOnly: CREDENTIAL_CODES.has(code) || providerLevel,
+                  // 流中断后的切换同样要装得下当前上下文（request.sessionId 可读）
+                  minWindow: headroomFloor(hardWindow, cfg.windowHeadroomTokens) || failNeed,
+                  hardWindow,
                   ...poolOptionsForSession(request?.sessionId),
                 })
                 if (target) {
@@ -2008,8 +2246,14 @@ export function createFailover(ctx, deps = {}) {
             note({ kind: 'provider-escalation', provider: current.provider, code })
             logger?.warn?.(`[model-health] ${current.provider} 连续失败，判定厂商级故障 → 强制跨厂商切换`)
           }
+          const failNeed = code === 'CONTEXT_WINDOW_EXCEEDED' ? windowNeedOf(current, error, error?.failure) : 0
+          const contextTokens = readContextTokens(sessionId ?? request?.sessionId, { fresh: true })
+          const hardWindow = Math.max(contextTokens, failNeed)
           const target = await pick(current, {
             otherProvidersOnly: CREDENTIAL_CODES.has(code) || providerLevel,
+            // 同上：流内失败换模型也必须装得下当前上下文
+            minWindow: headroomFloor(hardWindow, cfg.windowHeadroomTokens) || failNeed,
+            hardWindow,
             ...poolOptionsForSession(request?.sessionId),
           })
           if (!target) throw error
@@ -2099,7 +2343,15 @@ export function createFailover(ctx, deps = {}) {
         }
         // 准备阶段拿不到 sessionId，这里无法判断是不是外部应用会话；
         // 即使挑到池外模型，下一层 agent/request 的 pool pin 会把它钉回池内。
-        const target = await pick(current, { otherProvidersOnly: CREDENTIAL_CODES.has(code) || providerLevel })
+        // 窗口下限也没法按会话取（readContextTokens 在无会话时返回 0），
+        // 但窗口类故障的文案里带 need，仍然按 need 过滤。
+        const failNeed = code === 'CONTEXT_WINDOW_EXCEEDED' ? windowNeedOf(current, error, error?.failure) : 0
+        const target = await pick(current, {
+          otherProvidersOnly: CREDENTIAL_CODES.has(code) || providerLevel,
+          // 准备阶段拿不到会话上下文，只能靠故障文案里的规模；拿不到就按可用性优先
+          minWindow: failNeed ? headroomFloor(failNeed, cfg.windowHeadroomTokens) : 0,
+          hardWindow: failNeed,
+        })
         if (!target) throw error
         const effort = await alignEffort(config, target)
         const { reasoningEffort: _staleEffort, ...configRest } = config
@@ -2158,6 +2410,11 @@ export function createFailover(ctx, deps = {}) {
       preemptOnFirstRequest: cfg.preemptOnFirstRequest === true,
       cooldownMs: cfg.cooldownMs,
       quotaCooldownMs: cfg.quotaCooldownMs,
+      // 换模型的「装不装得下 / 质量下限」三件套（2026-12-09 事故新增）。
+      // stats 里对应 windowFiltered / windowChecked / windowGap / windowTightPicks / paidPreferred / degradedPicks。
+      windowHeadroomTokens: Math.max(0, Number(cfg.windowHeadroomTokens) || 0),
+      preferPaidModels: cfg.preferPaidModels !== false,
+      maxWindowChecks: Math.max(0, Number(cfg.maxWindowChecks) || 0),
       codes: [...codeSet()].sort(),
       prefer: cfg.prefer,
       exclude: cfg.exclude,
@@ -2253,6 +2510,14 @@ export function createFailover(ctx, deps = {}) {
     if (typeof patch.preemptOnFirstRequest === 'boolean') cfg.preemptOnFirstRequest = patch.preemptOnFirstRequest
     if (Number.isFinite(patch.quotaCooldownMs) && patch.quotaCooldownMs >= 0) {
       cfg.quotaCooldownMs = patch.quotaCooldownMs
+    }
+    // 上下文窗口地板与付费优先：运行时可调，不需要重启（不写宿主 settings，不热重载）。
+    if (Number.isFinite(patch.windowHeadroomTokens) && patch.windowHeadroomTokens >= 0) {
+      cfg.windowHeadroomTokens = Math.floor(patch.windowHeadroomTokens)
+    }
+    if (typeof patch.preferPaidModels === 'boolean') cfg.preferPaidModels = patch.preferPaidModels
+    if (Number.isFinite(patch.maxWindowChecks) && patch.maxWindowChecks >= 0) {
+      cfg.maxWindowChecks = Math.floor(patch.maxWindowChecks)
     }
     if (Array.isArray(patch.codes)) cfg.codes = patch.codes.map(String)
     if (Array.isArray(patch.prefer)) {
@@ -2431,5 +2696,23 @@ export function createFailover(ctx, deps = {}) {
     `[model-health] failover ${cfg.enabled === false ? '未启用' : '已启用'}（${cfg.allowCrossProvider ? '允许跨厂商' : '仅同厂商'}，失败类别 ${codeSet().size} 种）`,
   )
 
-  return { status, update, clearCooldowns, setAuto, isAuto, isPetSession, poolScopeForSession, dispose, selfTest, config: cfg }
+  return {
+    status,
+    update,
+    clearCooldowns,
+    setAuto,
+    isAuto,
+    isPetSession,
+    poolScopeForSession,
+    // 供 auto-continue 判断「这次换模型是不是降级」：纯本地知识（窗口 + 档位），不发网络请求。
+    infoOf: routeInfoOf,
+    // 诊断用：按当前配置挑一条候选（与故障处理走同一条 pick 路径）。
+    // 只读，不改冷却、不改会话、不发请求 —— 排障时用来回答「为什么会/不会选到某个模型」。
+    pickRoute: (current, options = {}) => pick(current, options),
+    // 当前上下文读数（排障/测试用；0 表示还没拿到宿主 usage）
+    contextTokensOf: (agentOrSessionId) => readContextTokens(agentOrSessionId),
+    dispose,
+    selfTest,
+    config: cfg,
+  }
 }

@@ -4,6 +4,48 @@ All notable changes to this project are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.4] — 2026-12-09
+
+A real incident: a network outage, a generic “continue” nudge, two failed switches, and a
+final landing on a 256K-window *free* model while the session already held 240K tokens.
+The context-compaction plugin then injected its “compressible ranges” hint, and the weak
+model treated that system hint as the task. Four independent fixes, each switchable.
+
+### Added
+
+- **Task anchor in the resumed turn** (`autoContinue.anchor`, default on). The injected
+  message now names *the user's last instruction* and *the last action before the break*
+  (tool call + result), so the model does not have to infer the goal from raw context.
+  Seeded from `session.snapshotEvents()` on cold start, so a plugin restart does not lose it.
+- **Compaction isolation** (`autoContinue.isolation`, default on). The message states that
+  compression / summarisation / “compressible ranges” hints are context management, not a
+  user task.
+- **Window floor for switching** (`failover.windowHeadroomTokens`, default 32768). A
+  candidate must fit *current context + headroom*; known-too-small candidates are dropped, and
+  candidates without a known window are verified once via `resolveModelInfo` before landing
+  (`failover.maxWindowChecks`, default 3).
+- **Paid-first switching** (`failover.preferPaidModels`, default on). When the current model
+  is not free, free candidates are only used if nothing else is left — and that is recorded
+  as `stats.degradedPicks`.
+
+### Changed
+
+- **A downgrade no longer refills the continuation budget** (`autoContinue.resetOnDowngrade`,
+  default `false` = new behaviour). Previously every `model/selection` change reset the chain
+  counter, so “flagship rate-limited → free small model” could continue forever, switching
+  down and extending each time. Downgrade is judged from local facts only: window too tight
+  (`window-tight`), window shrunk by >15% (`window-shrink`), lower strength tier (`rank-drop`),
+  free replacing paid (`free-model`). Unknown information keeps the old behaviour.
+
+### Observability
+
+- New stats: `windowFiltered`, `windowChecked`, `windowGap`, `paidPreferred`,
+  `degradedPicks` (failover) and `downgrades`, `upgraded`, `anchorSeeded`, `anchored`
+  (auto-continue). `recent` now records `downgrade-keep-budget`.
+- New read-only view: `failover.infoOf(provider, model)`, `failover.pickRoute(current, opts)`,
+  `autoContinue.anchorOf(sessionId)`.
+- Regression suite: `test/continuity.test.mjs` (22 offline cases).
+
 ## [0.3.3] — 2026-12-08
 
 The Auto switch could not be operated. Two independent causes, both fixed.

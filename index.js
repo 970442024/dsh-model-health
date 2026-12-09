@@ -361,6 +361,9 @@ export function apply(ctx, entryConfig = {}) {
       logger: ctx.logger,
       // 与宿主 @deepseek-ai/dsh-llm 的 createUserMessage 同形（补 role/id + 深冻结）
       makeMessage: createUserMessage,
+      // 判断「这次换模型是降级还是升级」需要窗口与强弱档位（纯本地知识，不发网络请求）。
+      // failover 已经维护这张表（目录窗口 + 从故障文案学到的真实窗口 + lib/rank.js 档位）。
+      modelInfoOf: (providerId, modelId) => failover?.infoOf?.(providerId, modelId),
     })
   } catch (error) {
     // 自动续写失败不允许拖垮健康检测与 failover
