@@ -1,0 +1,8 @@
+# dsh-go 适配层自己**不挂宿主逻辑**，只在 dsh-go 原生界面里出现。
+#
+# 健康引擎（探测 / 切换 / 续写 / 桥接）由同一个仓库根目录的 dsh-model-health
+# 负责，作为独立条目插进插件图；这里刻意不声明 insert，也不 under 任何条目：
+# 一旦插进去，同一次装配里就会有两个 model-health 实例抢同一批 hook。
+cordis:
+  - id: model-health-go
+    name: dsh-go-model-health

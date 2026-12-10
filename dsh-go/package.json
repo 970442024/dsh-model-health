@@ -1,0 +1,47 @@
+{
+  "name": "dsh-go-model-health",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "dsh-go native surface for dsh-model-health: one Auto pill, one status strip, one panel. Reads the health engine through its HTTP contract only.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/970442024/dsh-model-health.git",
+    "directory": "dsh-go"
+  },
+  "main": "lib/index.js",
+  "dependencies": {
+    "dsh-model-health": "file:.."
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": { "zh": "模型健康", "en": "Model health" },
+    "icon": "chart",
+    "contributes": {
+      "composer.actions": [
+        { "id": "mh-auto", "label": { "zh": "自动", "en": "Auto" }, "icon": "sparkle" }
+      ],
+      "composer.strip": [
+        { "id": "mh-status", "icon": "chart", "panel": "mh-panel" }
+      ],
+      "panels": [
+        {
+          "id": "mh-panel",
+          "title": { "zh": "模型健康", "en": "Model health" },
+          "icon": "chart",
+          "placement": ["session.tab", "plugin"]
+        }
+      ]
+    }
+  }
+}

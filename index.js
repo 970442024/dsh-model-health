@@ -244,6 +244,26 @@ export function writeHealth(p, modelId, health) {
 
 const API_BASE = '/api/model-health'
 
+// 绑定策略：给轻量适配层（dsh-go 原生插件）用的两种进路，语义完全一致。
+//   sidecar   = 本包注册的 HTTP 路由（/api/model-health*），适配层做真实 HTTP 调用
+//   inprocess = 走 cordis service（ctx.get("modelHealth")），适配层直接拿契约对象
+// 注意：cordis 的 ctx.get 受 fiber inject 隔离，跨插件取 service 必须声明
+// inject: ["modelHealth"]；取不到时适配层必须报「不可用」，不能静默降级。
+const BINDING_MODES = Object.freeze(['sidecar', 'inprocess'])
+
+function bindingInfo() {
+  return Object.freeze({
+    name: 'model-health',
+    package: 'dsh-model-health',
+    version: PLUGIN_VERSION,
+    apiBase: API_BASE,
+    protocolBase: PROTOCOL_BASE,
+    modes: BINDING_MODES,
+    // 适配层会逐个探测这些只读端点，确认侧桥真的挂上了
+    healthEndpoints: Object.freeze(['/v1/status', '/v1/manifest', '/failover', '/state']),
+  })
+}
+
 export function apply(ctx, entryConfig = {}) {
   const settings = { ...DEFAULTS, ...(entryConfig ?? {}) }
   const statePath = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'model-health', 'state.json')
@@ -279,6 +299,9 @@ export function apply(ctx, entryConfig = {}) {
   let loaded = null
   let running = null
   const progress = { active: false, total: 0, done: 0, providerId: null, startedAt: 0 }
+  // 复测（probePetPool）是独立于全量探测的链路，必须用独立进度对象，避免交叉累加
+  // （历史事故：两条链路共写 progress，面板出现 done=8/7）。
+  const poolProgress = { active: false, total: 0, done: 0, current: undefined, startedAt: 0, phase: 'idle' }
 
   const rawListModels = ctx.llm.listModels.bind(ctx.llm)
 
@@ -1300,6 +1323,12 @@ export function apply(ctx, entryConfig = {}) {
     const watchDue = reason === 'runtime-failure' || now - watchProbeAt >= WATCH_PROBE_GAP_MS
     const targets = [...new Set([...(pickedDue ? picked : []), ...(watchDue ? watch : [])])]
     if (targets.length === 0) return { skipped: 'throttled' }
+    poolProgress.active = true
+    poolProgress.total = targets.length
+    poolProgress.done = 0
+    poolProgress.current = undefined
+    poolProgress.startedAt = now
+    poolProgress.phase = 'probing'
     if (pickedDue) poolProbeAt = now
     if (watchDue) watchProbeAt = now
     poolProbeRunning = true
@@ -1315,6 +1344,7 @@ export function apply(ctx, entryConfig = {}) {
         const modelId = key.slice(cut + 1)
         const p = providerState(providerId)
         const previous = p.models?.[modelId]
+        poolProgress.current = key
         try {
           const health = await probeModel(providerId, modelId)
           const status = petStatusOf(health)
@@ -1330,6 +1360,7 @@ export function apply(ctx, entryConfig = {}) {
           // 探测本身没跑起来（上下文失效等）按未知处理，不动名单
           ctx.logger?.warn?.('model-health: pool probe ' + key + ' 抛错 ' + String(error?.message ?? error).slice(0, 120))
         }
+        poolProgress.done += 1
       }
       const removed = failed.length > 0 ? removeFromPetPool(failed, '复测判失效') : 0
       const back = restoreFromWatch(revived)
@@ -1343,6 +1374,9 @@ export function apply(ctx, entryConfig = {}) {
       return { reason, failed, revived: back }
     } finally {
       poolProbeRunning = false
+      poolProgress.active = false
+      poolProgress.phase = 'idle'
+      poolProgress.current = undefined
     }
   }
 
@@ -2226,6 +2260,9 @@ export function apply(ctx, entryConfig = {}) {
       totals,
       running: running !== null,
       progress: { ...progress },
+      // 复测（自动检测节流窗口内的只读复测）的独立进度，供面板显示
+      poolRunning: poolProbeRunning,
+      poolProgress: { ...poolProgress },
       lastRunAt: state.lastRunAt,
       // 外部应用只在这几个模型里自动切换；available 是其中当前仍然可用的
       pet: {
