@@ -107,7 +107,7 @@ export function splitKey(key) {
 // （含省略号）：15 字符的 openrouter/free 完整显示，16 字符起就被截成「xxx…」。
 // 所以拆行阈值取 16，给省略号留余量。拆法：在阈值附近找自然断点（/ - . _ :），
 // title 放前段，subtitle 以「↳」开头放后段 —— 两行拼起来就是完整名字。
-export const TITLE_CHARS = 16
+export const TITLE_CHARS = 20
 export function splitName(name, max = TITLE_CHARS) {
   const text = String(name ?? '')
   if ([...text].length <= max) return { first: text, rest: '' }
@@ -119,7 +119,27 @@ export function splitName(name, max = TITLE_CHARS) {
     if (ch === '/' || ch === '-' || ch === '.' || ch === '_' || ch === ':') { at = i; break }
   }
   if (at < 0) at = max
-  return { first: text.slice(0, at), rest: text.slice(at) }
+  // 断点字符两边都不要：前段以「-」结尾像没写完，后半段以「-」开头也别扭。
+  // 拼回去少一个分隔符，但读起来干净（sensenova-6.8-flash / ↳lite）。
+  while (at > 2 && '-._:/'.includes(text[at - 1])) at -= 1
+  let end = at
+  while (end < text.length && '-._:/'.includes(text[end])) end += 1
+  return { first: text.slice(0, at), rest: text.slice(end) }
+}
+
+// 失败原因太长没意义：原文是 "buddy: credential expired and refresh failed" 这类，
+// 一行只放得下 18 字，用户看到的永远是半句英文。归成几类短词，一眼能懂。
+export function reasonText(message, status, en = false) {
+  const raw = String(message ?? '').toLowerCase()
+  if (!raw) return ''
+  if (/credential|unauthori[sz]ed|401|log ?in|token|api ?key/.test(raw)) return en ? 'no credential' : '凭证失效'
+  if (/quota|balance|insufficient|429|rate ?limit/.test(raw)) return en ? 'quota' : '额度不足'
+  if (/403|forbidden|not ?allow/.test(raw)) return en ? 'forbidden' : '无权限 403'
+  if (/404|not ?found/.test(raw)) return en ? 'missing' : '模型不存在'
+  if (/timeout|timed ?out|etimedout/.test(raw)) return en ? 'timeout' : '超时'
+  if (/refused|econn|network|dns/.test(raw)) return en ? 'unreachable' : '连不上'
+  if (/500|502|503|server/.test(raw)) return en ? 'server error' : '服务端错误'
+  return String(message).replace(/^[a-z0-9_-]+:\s*/iu, '').slice(0, 12)
 }
 
 // 档位排序权重，与引擎 lib/rank.js 的 TIERS 一致：
@@ -302,7 +322,7 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
         row.tier ?? '?',
         ctxText(cwMap.get(row.key), locale),
         row.latencyMs ? row.latencyMs + 'ms' : '—',
-      ].filter(Boolean).join(' · ') + (row.message ? ` · ${String(row.message).slice(0, 24)}` : ''),
+      ].filter(Boolean).join(' · ') + (row.message ? ` · ${reasonText(row.message, row.state, en)}` : ''),
       // 状态词挪进 subtitle（tone 上色），trailing 用最短符号，title 全宽。
       trailing: row.enabled === false ? (en ? 'off' : '关') : row.usable ? '✓' : '✗',
       tone: row.enabled === false ? 'muted' : TONE_OF_STATE[row.state] ?? 'muted',
@@ -371,9 +391,12 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
             split.rest ? '↳' + split.rest : '',
             tag,
             providerId,
-            String(state?.message ?? '').slice(0, 24),
+            reasonText(state?.message, status, en),
           ].filter(Boolean).join(' · '),
-          trailing: en ? 'remove' : '移除',
+          // [@ 2026-12-13T14:50:00+08:00 | 副标题被 trailing 挤断 | 优化 | lib/index.js#L380]
+          // 老板：还要优化。截图里 trailing「移除」吃掉 50px，副标题的厂商名被截成「bu…」「rac…」。
+          // 区块标题已经写了「池内模型（点按移出）」，trailing 纯属重复 —— 去掉，
+          // 宽度全给 title 和 subtitle，厂商名和失败原因就完整了。
           tone,
           action: { id: 'removeFromPool', args: { key } },
         }

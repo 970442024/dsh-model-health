@@ -6,6 +6,7 @@ import {
   stripText,
   splitKey,
   splitName,
+  reasonText,
   TITLE_CHARS,
   TIER_RANK,
   isDefaultPool,
@@ -111,15 +112,34 @@ test('splitName 把超长模型名拆成两段，拼回等于原文', () => {
   ]) {
     const { first, rest } = splitName(name)
     assert.ok(rest !== '', `该拆却没拆：${name}`)
-    assert.equal(first + rest, name, '拼回必须等于原文')
+    // 断点处的分隔符被吃掉，所以拼回时允许中间少几个分隔符字符 —— 但不许少字母。
+    assert.ok(name.startsWith(first), `前段不是原文开头：${name} -> ${first}`)
+    assert.ok(name.endsWith(rest), `后段不是原文结尾：${name} -> ${rest}`)
+    const gap = name.slice(first.length, name.length - rest.length)
+    assert.match(gap, /^[-._:/]*$/u, `被吃掉的只能是分隔符，实际是「${gap}」`)
     assert.ok([...first].length <= TITLE_CHARS, `前段超长：${first}`)
   }
-  // 有自然断点时优先在断点处切，不把单词拦腰砍断
+  // 有自然断点时优先在断点处切，且前后段都不留悬空的分隔符
   const cut = splitName('nvidia/nemotron-3.5-super-vl:free')
-  assert.match(cut.first, /[-._:/]$/, `应在分隔符后断开：${cut.first}`)
+  assert.doesNotMatch(cut.first, /[-._:/]$/u, `前段不该以分隔符结尾：${cut.first}`)
+  assert.doesNotMatch(cut.rest, /^[-._:/]/u, `后段不该以分隔符开头：${cut.rest}`)
   // 空值与超短输入不抛错
   assert.deepEqual(splitName(''), { first: '', rest: '' })
   assert.deepEqual(splitName(undefined), { first: '', rest: '' })
+})
+
+test('reasonText 把英文失败原因归成一眼能懂的短词', () => {
+  assert.equal(reasonText('buddy: credential expired and refresh failed', 'failed'), '凭证失效')
+  assert.equal(reasonText('trae: no usable credential; log in first', 'failed'), '凭证失效')
+  assert.equal(reasonText('HTTP 429 rate limit', 'throttled'), '额度不足')
+  assert.equal(reasonText('404 not found', 'failed'), '模型不存在')
+  assert.equal(reasonText('connect ECONNREFUSED', 'failed'), '连不上')
+  assert.equal(reasonText('HTTP 403 forbidden', 'failed'), '无权限 403')
+  assert.equal(reasonText('Request timed out', 'timeout'), '超时')
+  assert.equal(reasonText('', 'ok'), '')
+  assert.equal(reasonText(undefined, undefined), '')
+  // 认不出的原文兜底截 12 字，不会把整段英文塞进去
+  assert.ok([...reasonText('weird vendor specific message', 'failed')].length <= 12)
 })
 
 // ---------------------------------------------------------------- 面板结构（适配 dsh-go 原生界面）
@@ -208,7 +228,8 @@ test('模型行带上下文窗口与失败原因', () => {
   input.models.body.models[1].message = 'no usable credential'
   const data = composePanel(input, { locale: 'zh-CN', memo: {} })
   assert.match(data.modelRows[0].subtitle, /窗口 128K/)
-  assert.match(data.modelRows[1].subtitle, /no usable credential/)
+  // 失败原因归成短标签（原来是半句英文，一行放不下也没信息量）
+  assert.match(data.modelRows[1].subtitle, /凭证失效/)
 })
 
 test('池设置开关写进 data，默认池不带 flag', () => {
