@@ -147,6 +147,9 @@ export function reasonText(message, status, en = false) {
 // 写错档位名会让「按档位排」把轻量模型排到最强的前面（历史 bug）。
 export const TIER_RANK = Object.freeze({ strong: 5, good: 4, standard: 3, light: 2, weak: 1, unknown: 0 })
 
+// 桥接 list 单屏上限（kit/lib/view-check.js 的 P.listItems = 50），分页统一用它。
+export const LIST_MAX = 50
+
 export const TONE_OF_STATE = Object.freeze({
   ok: 'good',
   throttled: 'warn',
@@ -205,7 +208,18 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
   const sortKey = String(memo.sortKey ?? 'tier')
   const filterKey = String(memo.filterKey ?? 'all')
   // 列表分页：App 的 list 最多 50 行，一次给 10 行、点一次加 10，别一屏塞满。
-  const modelLimit = Math.min(50, Math.max(10, Number(memo.modelLimit ?? 10) || 10))
+  // [@ 2026-12-13T18:53:00+08:00 | 列表硬截 12 个 | 优化 | lib/index.js#L208]
+  // 老板：不要截断，超出限制就点击下一页。桥接 list 单屏上限 50 行（P.listItems），
+  // 所以上限抬到 50，超出部分用「下一页」翻。
+  const modelLimit = Math.min(LIST_MAX, Math.max(10, Number(memo.modelLimit ?? 10) || 10))
+
+  // 池内 / 可加入也分页：桥接 list 单屏上限 50，超出的靠「下一页」翻，不再静默丢掉。
+  const poolInLimit = Math.min(LIST_MAX, Math.max(10, Number(memo.poolInLimit ?? 10) || 10))
+  const poolAddLimit = Math.min(LIST_MAX, Math.max(10, Number(memo.poolAddLimit ?? 10) || 10))
+  const poolSelected = Array.isArray(input?.poolDetail?.body?.selected) ? input.poolDetail.body.selected : []
+  const poolSelectedSet = new Set(poolSelected)
+  const poolAddable = (Array.isArray(input?.poolDetail?.body?.candidates) ? input.poolDetail.body.candidates : [])
+    .filter((item) => !poolSelectedSet.has(item.key))
 
   const view = selectModels(models, { search: needle, sortKey, filterKey })
 
@@ -348,6 +362,16 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
       ? (en ? `Show 10 more (${view.length - modelLimit} left)` : `再看 10 个（还有 ${view.length - modelLimit} 个）`)
       : (en ? 'All shown' : '已全部显示'),
 
+    // ---- 池内 / 可加入分页：桥接 list 单屏 50 行，超出靠翻页，不再静默丢弃 ----
+    poolInTotal: poolSelected.length,
+    poolInLabel: poolSelected.length > poolInLimit
+      ? (en ? `In pool ${poolInLimit}/${poolSelected.length} · tap for more` : `池内 ${poolInLimit}/${poolSelected.length} · 点「下一页」继续`)
+      : (en ? `In pool ${poolSelected.length}` : `池内 ${poolSelected.length} 个`),
+    poolAddTotal: poolAddable.length,
+    poolAddLabel: poolAddable.length > poolAddLimit
+      ? (en ? `Addable ${poolAddLimit}/${poolAddable.length} · tap for more` : `可加入 ${poolAddLimit}/${poolAddable.length} · 点「下一页」继续`)
+      : (en ? `Addable ${poolAddable.length}` : `可加入 ${poolAddable.length} 个`),
+
     poolRows: poolList.map((pool) => {
       // 可用/总数：总数取池规模（默认池 = 已启用的模型数），可用取池内当前检测通过的模型数。
       // poolStats 由面板取数时逐池查一次 /pools?name= 得到（池数量很少，代价可忽略）。
@@ -369,8 +393,8 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
     }),
     // 池内成员：title 只放模型名（完整、不带厂商前缀），厂商与状态放副标题，
     // 手机上才读得出「这是哪个模型」——之前整串 provider/model 挤在 title 里被省略号吃掉。
-    inPoolRows: (Array.isArray(input?.poolDetail?.body?.selected) ? input.poolDetail.body.selected : [])
-      .slice(0, 12)
+    inPoolRows: poolSelected
+      .slice(0, poolInLimit)
       .map((key) => {
         const { providerId, modelId } = splitKey(key)
         const state = input?.poolDetail?.body?.states?.[key]
@@ -407,15 +431,11 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
         }
       }),
     addableRows: (() => {
-      const selected = new Set(Array.isArray(input?.poolDetail?.body?.selected) ? input.poolDetail.body.selected : [])
-      const candidates = Array.isArray(input?.poolDetail?.body?.candidates) ? input.poolDetail.body.candidates : []
       // [@ 2026-12-13T18:51:00+08:00 | 可加入只显示 12 个 | 修复 | lib/index.js#L414]
-      // 老板：可加入 16 个怎么才展示 12 个。原来硬编码 slice(0,12)，
-      // 候选多于 12 时后面的直接消失，用户以为没有。桥接 list 上限是 50 行，
-      // 取满 50 就够（当前候选最多几十个）。
-      return candidates
-        .filter((item) => !selected.has(item.key))
-        .slice(0, 50)
+      // 老板：可加入 16 个怎么才展示 12 个；随后又要求「不要截断，超出限制就点击下一页」。
+      // 现在按 poolAddLimit 分页，上限 50（桥接 list 单屏上限）。
+      return poolAddable
+        .slice(0, poolAddLimit)
         .map((item) => {
           const split = splitName(item.model ?? item.key)
           // [@ 2026-12-13T18:44:00+08:00 | 可加入行与池内行格式不一致 | 优化 | lib/index.js#L409]
@@ -712,13 +732,24 @@ export function panelView(data = {}, locale = 'zh-CN') {
       type: 'collapsible',
       label: t('池内模型（点按移出）', 'In pool (tap to remove)'),
       expanded: false,
-      children: [{ type: 'list', items: bind('inPoolRows') }],
+      children: [
+        { type: 'list', items: bind('inPoolRows') },
+        // [@ 2026-12-13T18:56:00+08:00 | 超出就翻页不截断 | 优化 | lib/index.js#L718]
+        // 老板：不要截断，超出限制就点击下一页。桥接 list 单屏 50 行，
+        // 这里每次 +10，还有剩余才显示按钮（全显示完不挂废按钮）。
+        { type: 'text', style: { size: 'caption' }, text: bind('poolInLabel') },
+        { type: 'actions', items: [{ label: t('下一页', 'Next page'), action: 'morePoolIn' }] },
+      ],
     },
     {
       type: 'collapsible',
       label: t('可加入的模型（点按加入）', 'Candidates (tap anywhere to add)'),
       expanded: false,
-      children: [{ type: 'list', items: bind('addableRows') }],
+      children: [
+        { type: 'list', items: bind('addableRows') },
+        { type: 'text', style: { size: 'caption' }, text: bind('poolAddLabel') },
+        { type: 'actions', items: [{ label: t('下一页', 'Next page'), action: 'morePoolAdd' }] },
+      ],
     },
     {
       type: 'form',
@@ -1862,6 +1893,28 @@ export function apply(ctx) {
           viewState.set(sessionId, memo)
           bump(sessionId)
           return { toast: en ? 'Applied' : '已应用', refresh: true }
+        },
+        morePoolIn: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const sessionId = sid(scope)
+          const memo = viewState.get(sessionId) ?? {}
+          const cur = Math.min(LIST_MAX, Math.max(10, Number(memo.poolInLimit ?? 10) || 10))
+          if (cur >= LIST_MAX) return { toast: en ? 'Already at the 50-row screen limit' : '已到单屏 50 行上限' }
+          memo.poolInLimit = Math.min(LIST_MAX, cur + 10)
+          viewState.set(sessionId, memo)
+          bump(sessionId)
+          return { toast: en ? `Showing ${memo.poolInLimit}` : `池内已显示 ${memo.poolInLimit} 个`, refresh: true }
+        },
+        morePoolAdd: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const sessionId = sid(scope)
+          const memo = viewState.get(sessionId) ?? {}
+          const cur = Math.min(LIST_MAX, Math.max(10, Number(memo.poolAddLimit ?? 10) || 10))
+          if (cur >= LIST_MAX) return { toast: en ? 'Already at the 50-row screen limit' : '已到单屏 50 行上限' }
+          memo.poolAddLimit = Math.min(LIST_MAX, cur + 10)
+          viewState.set(sessionId, memo)
+          bump(sessionId)
+          return { toast: en ? `Showing ${memo.poolAddLimit}` : `可加入已显示 ${memo.poolAddLimit} 个`, refresh: true }
         },
         moreModels: async (scope, event) => {
           const en = String(event?.locale ?? '').startsWith('en')
