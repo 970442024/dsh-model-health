@@ -409,9 +409,13 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
     addableRows: (() => {
       const selected = new Set(Array.isArray(input?.poolDetail?.body?.selected) ? input.poolDetail.body.selected : [])
       const candidates = Array.isArray(input?.poolDetail?.body?.candidates) ? input.poolDetail.body.candidates : []
+      // [@ 2026-12-13T18:51:00+08:00 | 可加入只显示 12 个 | 修复 | lib/index.js#L414]
+      // 老板：可加入 16 个怎么才展示 12 个。原来硬编码 slice(0,12)，
+      // 候选多于 12 时后面的直接消失，用户以为没有。桥接 list 上限是 50 行，
+      // 取满 50 就够（当前候选最多几十个）。
       return candidates
         .filter((item) => !selected.has(item.key))
-        .slice(0, 12)
+        .slice(0, 50)
         .map((item) => {
           const split = splitName(item.model ?? item.key)
           // [@ 2026-12-13T18:44:00+08:00 | 可加入行与池内行格式不一致 | 优化 | lib/index.js#L409]
