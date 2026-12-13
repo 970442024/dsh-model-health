@@ -88,6 +88,8 @@ const DEFAULTS = {
   anchorStepMaxChars: 240,
   isolation: true,
   resetOnDowngrade: false,
+  // 错误轮硬上限：模型切换会清零 count，这个不会 —— 挡住「每轮失败每轮续」的循环。
+  maxErrorTurns: 8,
   // 判定「降级」时用的窗口余量，与 failover 的 windowHeadroomTokens 保持同一口径。
   // 偏低只会少判几次降级，偏高会让「窗口刚好够」也被当成降级 —— 宁可保守。
   switchHeadroomTokens: 32768,
@@ -109,7 +111,7 @@ const DEFAULTS = {
 const INFRA =
   /(inactive context|cannot get required service|sessionProjections)/i
 const HARD_WALL =
-  /(FreeUsageLimit|free usage|RATE_LIMIT|QUOTA|ACCOUNT_QUOTA|insufficient[ _-]?balance|余额|额度|unauthori[sz]ed|credential|AUTH|INVALID_REQUEST|CONTEXT_WINDOW|context length|too many tokens|preflight_compress_failed)/i
+  /(FreeUsageLimit|free usage|RATE_LIMIT|QUOTA|ACCOUNT_QUOTA|insufficient[ _-]?balance|余额|额度|unauthori[sz]ed|credential|AUTH|INVALID_REQUEST|CONTEXT_WINDOW|context length|too many tokens|preflight_compress_failed|MODEL_SWITCH_COMPACTION_FAILED|context compaction failed|compaction-basic)/i
 const RECOVERABLE =
   /(TRANSPORT|UPSTREAM|SERVER|TIMEOUT|EMPTY_RESPONSE|MALFORMED_RESPONSE|INVALID_RESPONSE|stream (ended|closed)|premature|connection reset|socket hang up|bad gateway|service unavailable|timeout|HTTP_5\d\d)/i
 
@@ -177,6 +179,7 @@ export function createAutoContinue(ctx, deps = {}) {
     errorWallContinued: 0, // 墙类错误被放行、仍然接续的次数（continueOnHardWall 生效的证据）
     injected: 0, // 实际补发的次数
     capped: 0, // 触到次数上限而放弃的次数
+    errorCappedHard: 0, // 错误轮硬上限（模型切换也不清零）触发、停止接续的次数
     superseded: 0, // 延后窗口内被用户新消息取代而放弃的次数
     dropped: 0, // 拿不到 agent / followup 而放弃的次数
     failed: 0, // 补发本身抛错的次数
@@ -437,6 +440,13 @@ export function createAutoContinue(ctx, deps = {}) {
     // 正常收尾或用户接管：网络恢复次数清零（下次断网重新计数）
     entry.networkResumes = 0
     entry.networkSince = null
+    // 错误轮硬计数与「链计数」分开清：用户接管或任务正常收尾才算翻篇，
+    // 模型切换不清（见 onErrorEnd 里的 error-capped-hard）。
+    if (why !== '模型已切换') {
+      entry.errorTurns = 0
+      entry.errorSince = 0
+      entry.hardCapped = false
+    }
     if (entry.count === 0) return
     entry.count = 0
     entry.since = Date.now()
@@ -623,6 +633,42 @@ export function createAutoContinue(ctx, deps = {}) {
       stats.errorBlocked += 1
       record({ at: Date.now(), sessionId, turn, action: 'error-blocked', reason: 'unclassified', code, text: text.slice(0, 120) })
       logger?.warn?.(`[model-health] ${sessionId}: 轮失败但无法判定可否恢复，不自动接续 → ${text.slice(0, 120)}`)
+      if (/MODEL_SWITCH_COMPACTION_FAILED|context compaction failed|compaction-basic/i.test(text)) {
+        logger?.warn?.(
+          `[model-health] 提示：${sessionId} 为 MODEL_SWITCH_COMPACTION_FAILED，给备用模型 adapter 配置 contextWindow（参考 DSH 官方 compaction-basic 提示）`,
+        )
+      }
+      return
+    }
+    // [@ 2026-12-13T11:42:00+08:00 | 错误轮硬上限,模型切换不重置 | 修复 | auto-continue.js#L630-L650]
+    // 链计数会被「模型已切换」清零，单靠它挡不住「每轮都失败→每轮都切换→每轮都续」的循环。
+    // errorTurns 只被「用户新消息」和「正常收尾」清零，与模型切换无关。
+    const hardLimit = Number(cfg.maxErrorTurns) > 0 ? Number(cfg.maxErrorTurns) : DEFAULTS.maxErrorTurns
+    entry.errorTurns = Number(entry.errorTurns) || 0
+    entry.errorSince = Number(entry.errorSince) || 0
+    if (!entry.errorSince) entry.errorSince = Date.now()
+    // 窗口滑过 ERRoR_WINDOW_MS 就重新开始数，避免历史错误永久拖累
+    if (Date.now() - entry.errorSince > ERROR_WINDOW_MS) {
+      entry.errorTurns = 0
+      entry.errorSince = Date.now()
+    }
+    entry.errorTurns += 1
+    if (entry.errorTurns > hardLimit) {
+      // 触发一次就够了：后面每轮都记一遍会让日志里出现一串重复的 error-capped-hard，
+      // 复盘时看不出「到底停在第几次」。用 hardCapped 锁住，直到用户新消息或正常收尾。
+      const firstTime = entry.hardCapped !== true
+      entry.hardCapped = true
+      if (firstTime) stats.errorCappedHard += 1
+      if (firstTime) {
+        record({
+          at: Date.now(), sessionId, turn, action: 'error-capped-hard',
+          errorTurns: entry.errorTurns, hardLimit, code, text: text.slice(0, 120),
+        })
+        logger?.warn?.(
+          `[model-health] ${sessionId}: ${Math.round(ERROR_WINDOW_MS / 60000)} 分钟内已连续 ${entry.errorTurns} 轮失败` +
+            `（上限 ${hardLimit}），停止自动接续 —— 换模型治不好，需要看错误本身`,
+        )
+      }
       return
     }
     if (entry.count >= limit) {
@@ -649,7 +695,9 @@ export function createAutoContinue(ctx, deps = {}) {
   // 真流量实测：injected 记了 1 次，但第二轮 requests 没涨、界面停在「处理失败」——
   // 就是用户报的「切完模型、也补了继续，任务还是不动」。
   // whenIdle() 等的是 activityDone，而 kick 的 finally 先置 idle 再 resolve ⇒ 此时补发必能起一轮。
-  const IDLE_WAIT_MS = 3000 // whenIdle 上限：相位卡住时不能把补发无限期拖住
+  // 错误轮计数的时间窗：超过就重新数，历史错误不永久拖累。
+const ERROR_WINDOW_MS = 10 * 60 * 1000
+const IDLE_WAIT_MS = 3000 // whenIdle 上限：相位卡住时不能把补发无限期拖住
   const AGENT_LOOKUP_RETRIES = 4
   const AGENT_LOOKUP_DELAY_MS = 300
   const INJECT_ATTEMPTS = 3
@@ -990,11 +1038,22 @@ export function createAutoContinue(ctx, deps = {}) {
                 `[model-health] ${session.id}: 模型切换到更弱/更小的 ${key}（${verdict.reasons.join('、')}），` +
                   `保留续写预算 ${entry.count}/${limitOf()}（降级不算新开始）`,
               )
-            } else {
-              // 只有「能证明不是降级」才算升级；信息不足（unknown）也照旧清零，
-              // 但不要把它计进 upgraded —— 否则计数会把「不知道」说成「变强了」。
-              if (verdict.unknown !== true) stats.upgraded += 1
+            } else if (verdict.unknown !== true) {
+              stats.upgraded += 1
               resetChain(session.id, '模型已切换')
+            } else {
+              // [@ 2026-12-13T11:40:00+08:00 | 信息不足的切换不再清零续写预算 | 修复 | auto-continue.js#L960-L1005]
+              // 事故（session-c66b5a8e）：每轮 turn/end 都是 MODEL_SWITCH_COMPACTION_FAILED，
+              // failover 立刻切一次模型，model/selection 落盘后 judgeSwitch 因窗口/档位信息缺失
+              // 返回 unknown ⇒ 走清零分支 ⇒ 续写计数恒为 1，2 次上限形同虚设，任务无限续下去。
+              // 「不知道是不是升级」不等于「一定是升级」，这里不清零，只留痕。
+              record({
+                at: Date.now(),
+                sessionId: session.id,
+                action: 'switch-unknown-keep-budget',
+                to: { provider: data.provider, model: data.model, window: nextInfo?.window, rank: nextInfo?.rank },
+                count: entry.count,
+              })
             }
           }
         }
@@ -1059,6 +1118,9 @@ export function createAutoContinue(ctx, deps = {}) {
     if (Number.isFinite(patch.windowDropTolerance) && patch.windowDropTolerance >= 0 && patch.windowDropTolerance <= 0.9) {
       cfg.windowDropTolerance = patch.windowDropTolerance
     }
+    if (Number.isFinite(patch.maxErrorTurns) && patch.maxErrorTurns >= 1) {
+      cfg.maxErrorTurns = Math.floor(patch.maxErrorTurns)
+    }
     return {
       ok: true,
       config: {
@@ -1071,6 +1133,7 @@ export function createAutoContinue(ctx, deps = {}) {
         anchor: cfg.anchor !== false,
         isolation: cfg.isolation !== false,
         resetOnDowngrade: cfg.resetOnDowngrade !== false,
+        maxErrorTurns: Number(cfg.maxErrorTurns) > 0 ? Number(cfg.maxErrorTurns) : DEFAULTS.maxErrorTurns,
       },
     }
   }
@@ -1079,6 +1142,8 @@ export function createAutoContinue(ctx, deps = {}) {
     return {
       enabled: cfg.enabled !== false,
       maxContinuations: limitOf(),
+      // 错误轮硬上限：模型切换也不清零，挡住「每轮失败每轮续」的循环。
+      maxErrorTurns: Number(cfg.maxErrorTurns) > 0 ? Number(cfg.maxErrorTurns) : DEFAULTS.maxErrorTurns,
       // 必须暴露：否则「失败后不接续」到底是关掉了还是判断成墙了，从外面看不出来。
       continueOnError: cfg.continueOnError !== false,
       // 墙类错误是否也接续：和上面那个开关分开暴露，否则「没继续」到底关在了哪一层看不出来。

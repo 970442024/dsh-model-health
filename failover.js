@@ -70,6 +70,7 @@ const CODE_ALIASES = {
   NETWORK_ERROR: 'TRANSPORT',
   STREAM_INCOMPLETE: 'TRANSPORT',
   INCOMPLETE_STREAM: 'TRANSPORT',
+  MODEL_SWITCH_COMPACTION_FAILED: 'CONTEXT_WINDOW_EXCEEDED',
 }
 
 // 凭证类错误：同一厂商内换模型没用（共用一套 key/账号），必须出到别的厂商才算真换了。
@@ -718,6 +719,18 @@ export function createFailover(ctx, deps = {}) {
       if (fromCatalog > 0) {
         learnWindow(providerId, modelId, fromCatalog)
         win = fromCatalog
+      }
+    }
+    // [@ 2026-12-13T11:41:00+08:00 | 窗口兜底补健康记录,窗口误判成0导致假降级 | 修复 | failover.js#L714-L732]
+    // 事故：日志里 glm-5.3 的 window 一直是 0，judgeSwitch 因此把正常切换判成 rank-drop。
+    // rank 表来自 cachedCatalog，目录缓存早于配置更新时 contextWindow 会是 null；
+    // 健康记录（state.providers[p].models[m]）读的是配置里真实的 contextWindow，是可靠兜底。
+    if (win === undefined) {
+      const st = currentState()
+      const fromHealth = Number(st?.providers?.[providerId]?.models?.[modelId]?.contextWindow) || 0
+      if (fromHealth > 0) {
+        learnWindow(providerId, modelId, fromHealth)
+        win = fromHealth
       }
     }
     return {
@@ -1692,9 +1705,13 @@ export function createFailover(ctx, deps = {}) {
       // 用户手选过（已确证的那条）、且会话仍指向它：Auto 不抢。这就是「手动优先，自动兜底」。
       if (state?.userRoute && sameRoute(resolved, state.userRoute)) return ret(resolved)
       const autoContext = readContextTokens(agent)
+      // [@ 2026-12-13T12:33:00+08:00 | petPool 未声明,池约束从未生效 | 修复 | failover.js#L1708-L1712]
+      // 事故：这两处写的是 petPool（只存在于 options 上的旧别名，从未在本作用域声明），
+      // 每次 Auto 挑选都抛 ReferenceError 被上层吞掉，结果「池」形同虚设 ——
+      // 用户看到的就是「自动切换跑到了池外」。真正要传的是 scope.keys。
       const best = await pick(resolved, {
         includeCurrent: true,
-        petPool,
+        ...poolOptionsOf(agent),
         // Auto 的落点同样要装得下当前上下文：Auto 是「挑一个能干活的最优」，
         // 不是「挑一个还能回话的」。装不下只会立刻触发上下文压缩提示。
         minWindow: headroomFloor(autoContext, cfg.windowHeadroomTokens),
@@ -1747,7 +1764,7 @@ export function createFailover(ctx, deps = {}) {
     if (preemptAllowed && (coolingNow || routeKnownBad) && budgetLeft(sessionId, turn, auto)) {
       const preemptContext = readContextTokens(agent)
       const pick_ = await pick(resolved, {
-        petPool,
+        ...poolOptionsOf(agent),
         minWindow: headroomFloor(preemptContext, cfg.windowHeadroomTokens),
         hardWindow: preemptContext,
       })

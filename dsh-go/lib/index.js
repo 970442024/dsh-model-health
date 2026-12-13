@@ -16,6 +16,11 @@
 // 每个 1~3ms，远小于界面 12s 的刷新间隔。
 //
 // 出口只有两条：本文件的 dshGo 注册，和 extract-domain.mjs 里的纯函数。
+import { readFileSync } from 'node:fs'
+import { createHash, createHmac } from 'node:crypto'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
 export const name = 'dsh-go-model-health'
 
 const API = '/api/model-health'
@@ -159,19 +164,26 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
   const needle = String(memo.search ?? '').trim().toLowerCase()
   const sortKey = String(memo.sortKey ?? 'tier')
   const filterKey = String(memo.filterKey ?? 'all')
+  // 列表分页：App 的 list 最多 50 行，一次给 10 行、点一次加 10，别一屏塞满。
+  const modelLimit = Math.min(50, Math.max(10, Number(memo.modelLimit ?? 10) || 10))
 
-  let view = models.slice()
-  if (needle) {
-    view = view.filter((row) => `${row.name ?? ''} ${row.model ?? ''} ${row.provider ?? ''}`.toLowerCase().includes(needle))
-  }
-  if (filterKey === 'usable') view = view.filter((row) => row.usable === true)
-  else if (filterKey === 'off') view = view.filter((row) => row.enabled === false)
-
-  if (sortKey === 'latency') view.sort((a, b) => (a.latencyMs ?? 1e9) - (b.latencyMs ?? 1e9))
-  else if (sortKey === 'name') view.sort((a, b) => String(a.name ?? a.model).localeCompare(String(b.name ?? b.model)))
-  else view.sort((a, b) => (TIER_RANK[b.tier] ?? 0) - (TIER_RANK[a.tier] ?? 0))
+  const view = selectModels(models, { search: needle, sortKey, filterKey })
 
   const usableCount = models.filter((row) => row.usable === true).length
+
+  // 上下文窗口只有 /state 的完整清单里带，按 provider/model 建索引给模型行用。
+  const cwMap = new Map()
+  for (const p of Array.isArray(state.providers) ? state.providers : []) {
+    for (const m of Array.isArray(p.models) ? p.models : []) {
+      if (m?.id && Number(m.contextWindow) > 0) cwMap.set(`${p.id}/${m.id}`, Number(m.contextWindow))
+    }
+  }
+  const ctxText = (n, loc) => {
+    const v = Number(n ?? 0)
+    if (!(v > 0)) return ''
+    const k = v >= 1024 ? `${Math.round(v / 1024)}K` : `${v}`
+    return String(loc).startsWith('en') ? `ctx ${k}` : `窗口 ${k}`
+  }
 
   // ---- 手动覆盖：2 分钟内算「刚刚」，之后当作已回到自动 ----
   const manualRows = history.filter((row) => row?.kind === 'auto-user-pick' || row?.kind === 'user-pick')
@@ -198,7 +210,9 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
 
   return {
     // 连接状态：面板顶部永远先说清「引擎在不在」，否则后面的数字都是假的
-    engineOk: input?.state?.ok === true,
+    // 引擎的 /state 是裸对象（没有 ok 字段），只有 HTTP 层失败时才拿不到 totals。
+    // 之前用 state.ok===true 判定，永远 false —— 面板整体空、按钮全失效的根因。
+    engineOk: input?.state?.ok === true || (input?.state?.status === 200 && Boolean(input?.state?.body?.totals)),
     engineVersion: String(input?.status?.body?.version ?? ''),
     autoOn,
     autoText: autoOn
@@ -228,7 +242,12 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
     lastSwitchText: lastSwitch
       ? `${lastSwitch.from ?? '?'} → ${lastSwitch.to ?? '?'}${lastSwitch.at ? ' · ' + timeText(lastSwitch.at, locale) : ''}`
       : (en ? 'No switch since start-up' : '本次运行还没切换过'),
-    flashText: flashing ? (en ? `Switched to ${shortModel(lastSwitch.to, 20)}` : `刚切到 ${shortModel(lastSwitch.to, 20)}`) : '',
+    // 面板里的闪示同样写清 from → to，和状态条口径一致（老板 2026-12-13：要显示从什么切到什么）。
+    flashText: flashing
+      ? (en
+        ? `Switched ${shortModel(lastSwitch.from ?? '?', 18)} → ${shortModel(lastSwitch.to, 18)}`
+        : `刚切换：${shortModel(lastSwitch.from ?? '?', 18)} → ${shortModel(lastSwitch.to, 18)}`)
+      : '',
     switchCount: history.length,
     switchRows: history
       .slice(-5)
@@ -241,40 +260,94 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
     probeLabel: running
       ? `${isFull ? (en ? 'Health check' : '健康检测') : (en ? 'Auto recheck' : '自动复测')}${current_ ? ' ' + current_ : '…'}`
       : (en ? 'Probe progress' : '健康检测进度'),
-    probeCurrent: running ? current_ || (en ? 'working…' : '检测中…') : '',
+    // 不检测时别留空：空绑定在 App 里显示成「—」，看着像坏了。
+    probeCurrent: running
+      ? current_ || (en ? 'working…' : '检测中…')
+      : (done > 0 ? (en ? `done ${done}/${total}` : `已完成 ${done}/${total}`) : en ? 'idle' : '空闲'),
     lastRunText: state.lastRunAt ? timeText(state.lastRunAt, locale) : '—',
 
-    modelRows: view.slice(0, 10).map((row) => ({
-      title: row.name || row.model,
-      subtitle: `${row.provider ?? '?'} · ${row.tier ?? '?'} · ${row.latencyMs ? row.latencyMs + 'ms' : '—'}`,
+    // [@ 2026-12-13T12:49:00+08:00 | 完整模型名不可见 | 修复 | lib/index.js#L265]
+    // 事故：title 取 row.name（厂商前缀 + 括号说明，如 "OpenAI: GPT-5.6 Sol Pro (batch)"），
+    // 手机上一行放不下就被省略号吃掉，用户看不到到底是哪个模型。
+    // 现在 title 用完整 model id（唯一、无歧义），友好名放进副标题第一段。
+    modelRows: view.slice(0, modelLimit).map((row) => ({
+      title: row.model || row.name || row.key,
+      // 副标题：厂商 · 档位 · 窗口 · 延迟；失败原因单独一行显示，跟 Web UI 一致。
+      subtitle: [
+        row.name && row.name !== row.model ? row.name : '',
+        row.provider ?? '?',
+        row.tier ?? '?',
+        ctxText(cwMap.get(row.key), locale),
+        row.latencyMs ? row.latencyMs + 'ms' : '—',
+      ].filter(Boolean).join(' · ') + (row.message ? ` · ${String(row.message).slice(0, 40)}` : ''),
       trailing: row.enabled === false ? (en ? 'off' : '关') : row.usable ? (en ? 'usable' : '可用') : (en ? 'down' : '不可用'),
       tone: row.enabled === false ? 'muted' : TONE_OF_STATE[row.state] ?? 'muted',
       action: { id: 'pickModel', args: { key: row.key, enabled: row.enabled !== false } },
     })),
-    viewHint: needle || filterKey !== 'all' ? (en ? `Filtered: ${view.length}` : `已筛选：${view.length} 个`) : '',
+    viewHint: needle || filterKey !== 'all'
+      ? (en ? `${view.length} shown · sort ${sortKey}` : `筛出 ${view.length} 个 · 排序 ${sortKey}`)
+      : (en ? `${view.length} models · sort ${sortKey}` : `共 ${view.length} 个 · 排序 ${sortKey}`),
     sortKey,
     filterKey,
     search: String(memo.search ?? ''),
+    failover: prefs.failover !== false,
+    autoContinue: prefs.autoContinue !== false,
+    healthScan: prefs.healthScan !== false,
+    modelLimit,
+    // 「显示更多」按钮只在还有剩余时才出现，否则一屏全是废按钮。
+    moreLabel: view.length > modelLimit
+      ? (en ? `Show 10 more (${view.length - modelLimit} left)` : `再看 10 个（还有 ${view.length - modelLimit} 个）`)
+      : (en ? 'All shown' : '已全部显示'),
 
-    poolRows: poolList.map((pool) => ({
-      title: poolLabel(pool.name, locale),
-      subtitle: [
-        en ? `${pool.count} models` : `${pool.count} 个模型`,
-        pool.autoMode ? (en ? 'pool-auto' : '池自动') : '',
-        pool.enforce ? (en ? 'force' : '强制') : '',
-      ]
-        .filter(Boolean)
-        .join(' · '),
-      trailing: pool.name === current ? (en ? 'current' : '当前') : '',
-      action: { id: 'bindHere', args: { name: pool.name } },
-    })),
+    poolRows: poolList.map((pool) => {
+      // 可用/总数：总数取池规模（默认池 = 已启用的模型数），可用取池内当前检测通过的模型数。
+      // poolStats 由面板取数时逐池查一次 /pools?name= 得到（池数量很少，代价可忽略）。
+      const stat = input?.poolStats?.[pool.name]
+      const total = Number(stat?.total ?? pool.count ?? 0)
+      const avail = Number(stat?.available ?? 0)
+      return {
+        title: poolLabel(pool.name, locale),
+        subtitle: [
+          en ? `${avail}/${total} usable` : `可用 ${avail}/${total}`,
+          pool.autoMode ? (en ? 'pool-auto' : '池自动') : '',
+          pool.enforce ? (en ? 'force' : '强制') : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        trailing: pool.name === current ? (en ? 'current' : '当前') : '',
+        action: { id: 'bindHere', args: { name: pool.name } },
+      }
+    }),
+    // 池内成员：title 只放模型名（完整、不带厂商前缀），厂商与状态放副标题，
+    // 手机上才读得出「这是哪个模型」——之前整串 provider/model 挤在 title 里被省略号吃掉。
     inPoolRows: (Array.isArray(input?.poolDetail?.body?.selected) ? input.poolDetail.body.selected : [])
       .slice(0, 12)
-      .map((key) => ({
-        title: key,
-        subtitle: en ? 'in pool · tap to remove' : '在池内 · 点按移出',
-        action: { id: 'removeFromPool', args: { key } },
-      })),
+      .map((key) => {
+        const { providerId, modelId } = splitKey(key)
+        const state = input?.poolDetail?.body?.states?.[key]
+        const status = state?.status
+        // [@ 2026-12-13T12:53:00+08:00 | 可用状态做标签,方便一眼挑模型 | 优化 | lib/index.js#L316-L336]
+        // 老板：可用的要用标签显示「可用」，方便调整模型。之前状态混在副标题长句里，扫不出来。
+        // 标签 + 色调：可用=绿、检测失败=红、冷却中=黄、未检测=灰。
+        const tag = status === 'ok' ? (en ? 'usable' : '可用')
+          : status === 'failed' ? (en ? 'failed' : '不可用')
+          : status === 'cooling' ? (en ? 'cooling' : '冷却中')
+          : (en ? 'not checked' : '未检测')
+        const tone = status === 'ok' ? 'good'
+          : status === 'failed' ? 'bad'
+          : status === 'cooling' ? 'warn'
+          : 'muted'
+        return {
+          title: modelId || key,
+          // 失败原因（凭证/额度）压到 40 字以内，太长会把整行挤没。
+          subtitle: [providerId, String(state?.message ?? '').slice(0, 40), en ? 'tap to remove' : '点按移出']
+            .filter(Boolean)
+            .join(' · '),
+          trailing: tag,
+          tone,
+          action: { id: 'removeFromPool', args: { key } },
+        }
+      }),
     addableRows: (() => {
       const selected = new Set(Array.isArray(input?.poolDetail?.body?.selected) ? input.poolDetail.body.selected : [])
       const candidates = Array.isArray(input?.poolDetail?.body?.candidates) ? input.poolDetail.body.candidates : []
@@ -283,8 +356,13 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
         .slice(0, 12)
         .map((item) => ({
           title: item.model ?? item.key,
-          subtitle: `${item.provider ?? ''}${item.usable ? (en ? ' · usable' : ' · 可用') : ''}`,
+          // 这一行的动作是「加入」，trailing 必须留给动作，不能拿去做状态标签 ——
+          // 可用状态放进副标题，颜色用 tone 区分（可用=绿，未通过=灰）。
+          subtitle: [String(item.provider ?? ''), item.usable ? (en ? 'usable' : '可用') : (en ? 'not usable' : '未通过')]
+            .filter(Boolean)
+            .join(' · '),
           trailing: en ? 'add' : '加入',
+          tone: item.usable ? 'good' : 'muted',
           action: { id: 'addToPool', args: { key: item.key } },
         }))
     })(),
@@ -297,8 +375,124 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
     bridgeCalls: Number(bridgeStats.calls ?? 0),
     bridgeFailed: Number(bridgeStats.failed ?? 0),
 
+    // ---- 桥接（原生界面要能完整操作，不能只是看一眼端口）----
+    bridgeEnabled: bridge.enabled !== false,
+    bridgeListening: bridge.listening === true,
+    bridgePort: Number(bridge.port ?? 0),
+    // 未监听时别留空：空绑定显示成「—」，像坏了；写清「未监听」更像人话。
+    bridgeBaseUrl: String(bridge.baseUrl ?? '') || (en ? 'not listening' : '未监听'),
+    bridgeKeyMasked: String(bridge.keyMasked ?? '') || (en ? 'not generated' : '未生成'),
+    bridgeLanEnabled: bridge.lan?.enabled === true,
+    bridgeLanListening: bridge.lan?.listening === true,
+    bridgeLanPort: Number(bridge.lan?.port ?? 0),
+    bridgeLanUrl: String(bridge.lan?.baseUrl ?? '') || (en ? 'LAN off' : '局域网未开'),
+    bridgeLanKeyMasked: String(bridge.lan?.keyMasked ?? '') || (en ? 'not generated' : '未生成'),
+    bridgeHealthy: Number(bridgeStats.healthy ?? 0),
+    bridgeOk: Number(bridgeStats.ok ?? 0),
+    bridgePool: String(bridge.pool ?? ''),
+    bridgeLast: bridgeStats.lastModel
+      ? `${bridgeStats.lastModel}${bridgeStats.lastAt ? ' · ' + timeText(bridgeStats.lastAt, locale) : ''}`
+      : (en ? 'no calls yet' : '还没有调用'),
+    bridgeError: String(bridge.error ?? bridge.errors?.local ?? bridge.errors?.lan ?? ''),
+
+    // ---- 当前池的设置项（默认池没有这几项，界面要按池类型说明）----
+    poolName: poolLabel(current, locale),
+    poolIsDefault: isDefaultPool(current),
+    poolAutoMode: input?.poolDetail?.body?.autoMode === true,
+    poolEnforce: input?.poolDetail?.body?.enforce === true,
+    poolTierLock: input?.poolDetail?.body?.tierLock !== 'off',
+    // 「候选」在接口里指「还没进池、可以加进来的模型」，不是「池内可用的」——
+    // 两个数混在一句里，用户会以为 27 个里有 22 个能用。三个口径分开写清楚。
+    poolCountText: (() => {
+      const body = input?.poolDetail?.body ?? {}
+      const sel = Array.isArray(body.selected) ? body.selected : []
+      const avail = Array.isArray(body.available) ? body.available.length : 0
+      // candidates 是「候选集」（可能含已在池内的成员），直接当「可加入」数会偏大：
+      // 实测常用池 selected 27 / candidates 28，真实可加入只有 17 个。
+      const inPool = new Set(sel)
+      const cand = (Array.isArray(body.candidates) ? body.candidates : []).filter((item) => !inPool.has(item.key)).length
+      return en
+        ? `${sel.length} in pool · ${avail} usable · ${cand} addable`
+        : `池内 ${sel.length} 个 · 可用 ${avail} 个 · 可加入 ${cand} 个`
+    })(),
+    // 可用数偏低时必须解释一句，否则「4/27」看着像坏了。
+    poolAvailHint: (() => {
+      const body = input?.poolDetail?.body ?? {}
+      const sel = Array.isArray(body.selected) ? body.selected.length : 0
+      const avail = Array.isArray(body.available) ? body.available.length : 0
+      // 三种情况都给一句人话：绑定「」不是坏了，而是这一行永远有内容可读。
+      if (sel === 0) return en ? 'This pool has no models yet — add some from the Models tab.' : '这个池还没有成员，去「模型」页把要用的模型加进来。'
+      // 状态有 ok / cooling / failed / unknown 四种，别把「没检测」也算成「坏了」。
+      const states = body.states && typeof body.states === 'object' ? body.states : {}
+      const rows = Object.values(states)
+      const failed = rows.filter((row) => row?.status === 'failed').length
+      const cooling = rows.filter((row) => row?.status === 'cooling').length
+      const unknown = rows.filter((row) => row?.status === 'unknown').length
+      if (avail >= sel) return en ? `All ${sel} models in this pool passed the last check.` : `池内 ${sel} 个模型上次检测全部通过。`
+      const parts = []
+      if (failed > 0) parts.push(en ? `${failed} failed` : `${failed} 个检测失败`)
+      if (cooling > 0) parts.push(en ? `${cooling} cooling` : `${cooling} 个冷却中`)
+      if (unknown > 0) parts.push(en ? `${unknown} not checked` : `${unknown} 个还没检测`)
+      const why = parts.join(en ? ', ' : '、')
+      return en
+        ? `${why}. Auto switching only uses the ${avail} usable ones — tap 检测 to retry.`
+        : `${why}；自动切换只会用可用的那 ${avail} 个，点「检测」可以重测。`
+    })(),
+
+    poolAutoText: input?.poolDetail?.body?.autoMode === true ? (en ? 'on' : '开') : (en ? 'off' : '关'),
+    poolEnforceText: input?.poolDetail?.body?.enforce === true ? (en ? 'on' : '开') : (en ? 'off' : '关'),
+    poolTierText: input?.poolDetail?.body?.tierLock === 'off' ? (en ? 'off' : '关') : (en ? 'prefer' : '优先'),
+    poolFlag: String(memo.poolFlag ?? 'autoMode'),
+    // 输入框绑定的字段要先在 data 里存在，否则 App 写得进、读不回，下次 refresh 又变空。
+    newName: String(memo.newName ?? ''),
+
+    bridgeStateText: bridge.enabled === false
+      ? (en ? 'off' : '已关闭')
+      : bridge.listening === true
+        ? (en ? 'listening' : '正在监听')
+        : (en ? 'starting' : '未监听'),
+    bridgePoolText: bridge.pool ? String(bridge.pool) : (en ? 'no restriction' : '不限制'),
+    bridgeCallText: `${Number(bridgeStats.calls ?? 0)} / ${Number(bridgeStats.ok ?? 0)} / ${Number(bridgeStats.failed ?? 0)}`,
+    bridgeHealthyText: `${Number(bridgeStats.healthy ?? 0)}`,
+    bridgeLanText: bridge.lan?.enabled === true
+      ? (bridge.lan?.listening === true ? (en ? 'on · listening' : '开 · 监听中') : (en ? 'on · not listening' : '开 · 未监听'))
+      : (en ? 'off' : '关'),
+    bridgePortText: String(memo.bridgePortText ?? (bridge.port ?? 0)),
+    // 一行就能粘走的调用示例（多行在 text 里会被压平，索性写一行）。
+    bridgeCurl: (() => {
+      const base = String(bridge.baseUrl || `http://127.0.0.1:${bridge.boundPort || bridge.port || 19387}/v1`)
+      const model = String(bridgeStats.lastModel || 'auto').split('/').pop() || 'auto'
+      return `curl ${base}/chat/completions -H "authorization: Bearer <KEY>" -H "content-type: application/json" -d '{"model":"${model}","messages":[{"role":"user","content":"hi"}]}'`
+    })(),
+    bridgeLanPortText: String(memo.bridgeLanPortText ?? (bridge.lan?.port ?? 0)),
+
+    // ---- 厂商清单（Web UI 的「厂商卡片」区）----
+    providerRows: (Array.isArray(state.providers) ? state.providers : []).slice(0, 12).map((p) => {
+      const list = Array.isArray(p.models) ? p.models : []
+      const ok = list.filter((m) => m.state === 'ok' && m.enabled !== false).length
+      return {
+        title: p.name ?? p.id,
+        subtitle: [
+          list.length ? (en ? `${ok}/${list.length} ok` : `${ok}/${list.length} 可用`) : (en ? 'empty' : '目录为空'),
+          p.configuredCount ? (en ? `upstream ${p.configuredCount}` : `上游 ${p.configuredCount}`) : '',
+          p.error ? String(p.error).slice(0, 40) : '',
+        ].filter(Boolean).join(' · '),
+        trailing: p.configurable ? (en ? 'pull + test' : '拉取并检测') : (en ? 'test' : '检测'),
+        tone: p.error ? 'bad' : ok > 0 ? 'good' : 'muted',
+        action: { id: 'pullProvider', args: { providerId: p.id } },
+      }
+    }),
+    providerCount: (Array.isArray(state.providers) ? state.providers : []).length,
+
     consumerCount: consumers.length,
-    consumerRows: consumers.slice(0, 6).map((item) => `${item.id ?? item.label ?? '?'} · ${item.channel ?? ''}`),
+    consumerRows: consumers.slice(0, 12).map((item) => ({
+      title: String(item.id ?? item.label ?? '?'),
+      subtitle: [item.kind, item.channel, item.pool ? (en ? `pool ${item.pool}` : `池 ${item.pool}`) : '', item.lastAction]
+        .filter(Boolean)
+        .join(' · '),
+      trailing: `${Number(item.calls ?? 0)}`,
+      tone: 'muted',
+    })),
     cooldownCount: cooldowns.length,
     cooldownRows: cooldowns
       .slice(0, 6)
@@ -306,163 +500,299 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
   }
 }
 
+// 筛选 + 排序。界面行与批量动作都走这里，保证「点批量」作用的就是「看到的那批」。
+export function selectModels(models, { search = '', sortKey = 'tier', filterKey = 'all' } = {}) {
+  const needle = String(search ?? '').trim().toLowerCase()
+  let rows = (Array.isArray(models) ? models : []).slice()
+  if (needle) {
+    rows = rows.filter((row) =>
+      `${row?.name ?? ''} ${row?.model ?? ''} ${row?.provider ?? ''}`.toLowerCase().includes(needle),
+    )
+  }
+  if (filterKey === 'usable') rows = rows.filter((row) => row.usable === true)
+  else if (filterKey === 'off') rows = rows.filter((row) => row.enabled === false)
+  else if (filterKey === 'out') rows = rows.filter((row) => row.inPool !== true)
+  if (sortKey === 'latency') rows.sort((a, b) => (a.latencyMs ?? 1e9) - (b.latencyMs ?? 1e9))
+  else if (sortKey === 'name') rows.sort((a, b) => String(a.name ?? a.model).localeCompare(String(b.name ?? b.model)))
+  else rows.sort((a, b) => (TIER_RANK[b.tier] ?? 0) - (TIER_RANK[a.tier] ?? 0))
+  return rows
+}
+
 // 面板视图。纯函数：同一份 data 永远画出同一棵树，方便 test/ 断言。
+//
+// 结构对齐 Web UI 的 7 个区块（Panel / ModelPools / FeatureSwitches / BridgePanel /
+// Consumers / AutoModelSwitch + 厂商清单），手机屏幕放不下平铺，改用 8 个 tab 分区：
+// 每区只放它自己的控件，功能不砍。tab 标题都写死在视图里，数据全部走 data 绑定。
 export function panelView(data = {}, locale = 'zh-CN') {
   const en = String(locale).startsWith('en')
   const t = (zh, e) => (en ? e : zh)
   const d = data
   const bind = (key) => ({ $: `data.${key}` })
+
+  // 概览区：引擎不在时每个数字都是假的，先把它顶到最前面。
+  const overview = [
+    {
+      type: 'keyValue',
+      items: [
+        [t('自动切换', 'Auto'), bind('autoText')],
+        [t('当前模型', 'Current model'), bind('activeModel')],
+        [t('当前池', 'Pool'), bind('poolText')],
+        [t('可用 / 总数', 'Usable / total'), bind('usableText')],
+        [t('检测进度', 'Probe'), bind('probeText')],
+        [t('上次检测', 'Last check'), bind('lastRunText')],
+      ],
+    },
+    { type: 'progress', value: bind('probeRatio'), max: 1, label: bind('probeLabel'), caption: bind('probeCurrent') },
+    { type: 'callout', tone: 'info', text: bind('autoHint') },
+    ...(d.manualHint ? [{ type: 'text', tone: 'muted', text: bind('manualHint') }] : []),
+    ...(d.flashText ? [{ type: 'callout', tone: 'good', text: bind('flashText') }] : []),
+    {
+      type: 'actions',
+      items: [
+        { label: t('自动开/关', 'Toggle auto'), action: 'auto', style: 'primary' },
+        { label: t('健康检测', 'Check now'), action: 'probe' },
+        { label: t('自动检测', 'Auto check'), action: 'autoProbe' },
+        { label: t('刷新', 'Refresh'), action: 'refresh' },
+      ],
+    },
+  ]
+
+  // 模型区：搜索 / 排序 / 筛选 + 行内开关 + 批量。
+  const models = [
+    {
+      // 三个输入放进同一个表单：提交时 value 才带着 search/sortKey/filterKey 一起回来。
+      type: 'form',
+      submit: 'applyView',
+      submitLabel: t('应用', 'Apply'),
+      children: [
+        { type: 'textField', label: t('搜索模型', 'Search'), bind: 'data.search', placeholder: t('名称或厂商', 'name or provider'), maxLength: 40 },
+        {
+          type: 'segmented',
+          label: t('排序', 'Sort'),
+          bind: 'data.sortKey',
+          options: [
+            { label: t('档位', 'tier'), value: 'tier' },
+            { label: t('延迟', 'latency'), value: 'latency' },
+            { label: t('名称', 'name'), value: 'name' },
+          ],
+        },
+        {
+          type: 'segmented',
+          label: t('筛选', 'Filter'),
+          bind: 'data.filterKey',
+          options: [
+            { label: t('全部', 'all'), value: 'all' },
+            { label: t('可用', 'usable'), value: 'usable' },
+            { label: t('已关', 'off'), value: 'off' },
+            { label: t('未入池', 'out'), value: 'out' },
+          ],
+        },
+      ],
+    },
+    { type: 'text', tone: 'muted', text: bind('viewHint') },
+    { type: 'list', items: bind('modelRows') },
+    { type: 'text', style: { size: 'caption' }, text: bind('moreLabel') },
+    { type: 'actions', items: [{ label: t('显示更多', 'Show more'), action: 'moreModels' }] },
+    {
+      type: 'actions',
+      items: [
+        { label: t('全部启用', 'Enable all'), action: 'enableAll' },
+        { label: t('全部关闭', 'Disable all'), action: 'disableAll' },
+        { label: t('发现模型', 'Discover'), action: 'discover' },
+      ],
+    },
+    { type: 'text', tone: 'muted', text: t('下面两个按钮作用于当前筛选结果', 'These two act on the filtered list') },
+    {
+      type: 'actions',
+      items: [
+        { label: t('筛选结果入池', 'Add filtered'), action: 'addFiltered' },
+        { label: t('筛选结果出池', 'Remove filtered'), action: 'removeFiltered' },
+      ],
+    },
+  ]
+
+  // 池区：池列表、池内成员、候选、新建、池设置开关。
+  const pools = [
+    { type: 'text', tone: 'muted', text: t('点池名即绑定到当前会话', 'Tap a pool to bind this session') },
+    { type: 'list', items: bind('poolRows') },
+    { type: 'text', tone: 'muted', text: bind('poolCountText') },
+    { type: 'text', tone: 'muted', text: bind('poolAvailHint') },
+    { type: 'divider' },
+    {
+      type: 'form',
+      submit: 'flipPoolFlag',
+      submitLabel: t('切换该设置', 'Flip flag'),
+      children: [
+        {
+          type: 'segmented',
+          label: t('要切换的池设置', 'Pool flag to flip'),
+          bind: 'data.poolFlag',
+          options: [
+            { label: t('池自动', 'pool auto'), value: 'autoMode' },
+            { label: t('强制', 'enforce'), value: 'enforce' },
+            { label: t('限档位', 'tier lock'), value: 'tierLock' },
+          ],
+        },
+      ],
+    },
+    { type: 'keyValue', items: [[t('当前池', 'Pool'), bind('poolName')], [t('池自动', 'pool auto'), bind('poolAutoText')], [t('强制仅用池内', 'Enforce'), bind('poolEnforceText')], [t('优先同档位', 'Tier lock'), bind('poolTierText')]] },
+    { type: 'divider' },
+    {
+      type: 'collapsible',
+      label: t('池内模型（点按移出）', 'In pool (tap to remove)'),
+      expanded: false,
+      children: [{ type: 'list', items: bind('inPoolRows') }],
+    },
+    {
+      type: 'collapsible',
+      label: t('可加入的模型（点按加入）', 'Candidates (tap to add)'),
+      expanded: false,
+      children: [{ type: 'list', items: bind('addableRows') }],
+    },
+    {
+      type: 'form',
+      submit: 'createPool',
+      submitLabel: t('新建并绑定', 'Create + bind'),
+      children: [
+        { type: 'textField', label: t('新池名称', 'New pool name'), bind: 'data.newName', placeholder: t('例如 省钱池', 'e.g. cheap'), maxLength: 24 },
+      ],
+    },
+    {
+      type: 'actions',
+      items: [
+        { label: t('解绑（回默认）', 'Unbind'), action: 'unbind' },
+        { label: t('删除当前池', 'Delete pool'), action: 'deletePool' },
+      ],
+    },
+  ]
+
+  // 厂商区：拉取目录 / 单厂商检测，点一行即拉取并检测该厂商。
+  const providers = [
+    { type: 'text', tone: 'muted', text: t('点一行即拉取该厂商目录并检测；行尾显示可用数', 'Tap a row to pull and test that provider') },
+    { type: 'list', items: bind('providerRows') },
+    {
+      type: 'actions',
+      items: [
+        { label: t('一键检测全部', 'Test all'), action: 'probe', style: 'primary' },
+        { label: t('拉取全部目录', 'Pull all'), action: 'discover' },
+      ],
+    },
+  ]
+
+  // 功能区：三个开关 + 自动模式说明。
+  const switches = [
+    {
+      type: 'form',
+      submit: 'savePrefs',
+      submitLabel: t('保存开关', 'Save'),
+      children: [
+        { type: 'toggle', label: t('自动切换（failover）', 'Failover'), bind: 'data.failover' },
+        { type: 'toggle', label: t('自动续写', 'Auto continue'), bind: 'data.autoContinue' },
+        { type: 'toggle', label: t('健康检测', 'Health scan'), bind: 'data.healthScan' },
+      ],
+    },
+    { type: 'divider' },
+    { type: 'callout', tone: 'info', text: bind('autoHint') },
+    { type: 'keyValue', items: [[t('本会话自动', 'Session auto'), bind('autoText')], [t('统计', 'Stats'), bind('recordText')]] },
+  ]
+
+  // 桥接区：开关、端口、地址、Key、局域网、统计，全部可操作（复制走返回值）。
+  const bridge = [
+    { type: 'keyValue', items: [[t('状态', 'State'), bind('bridgeStateText')], [t('监听地址', 'Listen'), bind('bridgeBaseUrl')], [t('API Key', 'API key'), bind('bridgeKeyMasked')], [t('池限制', 'Pool'), bind('bridgePoolText')]] },
+    { type: 'text', tone: 'muted', text: t('端口 0 = 自动分配；改完点「应用端口」', 'Port 0 = auto; tap Apply port after editing') },
+    {
+      type: 'form',
+      submit: 'saveBridge',
+      submitLabel: t('应用端口', 'Apply port'),
+      children: [
+        { type: 'number', label: t('监听端口', 'Port'), bind: 'data.bridgePortText', min: 0, max: 65535, step: 1 },
+      ],
+    },
+    {
+      type: 'actions',
+      items: [
+        { label: t('开/关桥接', 'Start / stop'), action: 'toggleBridge', style: 'primary' },
+        { label: t('复制地址', 'Copy URL'), action: 'copyBridgeUrl' },
+        { label: t('复制 Key', 'Copy key'), action: 'copyBridgeKey' },
+        { label: t('重新生成 Key', 'New key'), action: 'regenBridgeKey' },
+      ],
+    },
+    { type: 'divider' },
+    { type: 'keyValue', items: [[t('局域网', 'LAN'), bind('bridgeLanText')], [t('局域网地址', 'LAN URL'), bind('bridgeLanUrl')], [t('局域网 Key', 'LAN key'), bind('bridgeLanKeyMasked')]] },
+    {
+      type: 'form',
+      submit: 'saveBridgeLan',
+      submitLabel: t('应用局域网端口', 'Apply LAN port'),
+      children: [
+        { type: 'number', label: t('局域网端口', 'LAN port'), bind: 'data.bridgeLanPortText', min: 0, max: 65535, step: 1 },
+      ],
+    },
+    {
+      type: 'actions',
+      items: [
+        { label: t('开/关局域网', 'LAN on / off'), action: 'toggleBridgeLan' },
+        { label: t('复制局域网地址', 'Copy LAN URL'), action: 'copyBridgeLanUrl' },
+      ],
+    },
+    { type: 'callout', tone: 'warn', text: t('开局域网等于把这台手机的模型能力暴露给同一网段，Key 会单独生成。', 'LAN exposes this phone\'s models to the whole subnet; it uses a separate key.') },
+    { type: 'divider' },
+    { type: 'keyValue', items: [[t('调用/成功/失败', 'Calls / ok / fail'), bind('bridgeCallText')], [t('健康候选', 'Healthy'), bind('bridgeHealthyText')], [t('最近一次', 'Last call'), bind('bridgeLast')]] },
+    { type: 'divider' },
+    { type: 'text', tone: 'muted', text: t('调用示例（把 <KEY> 换成上面的 Key）', 'Example call (replace <KEY>)') },
+    { type: 'text', style: { size: 'caption' }, text: bind('bridgeCurl') },
+    { type: 'actions', items: [{ label: t('复制示例', 'Copy example'), action: 'copyBridgeCurl' }] },
+    ...(d.bridgeError ? [{ type: 'callout', tone: 'bad', text: bind('bridgeError') }] : []),
+    { type: 'actions', items: [{ label: t('测一下', 'Test bridge'), action: 'testBridge', style: 'primary' }, { label: t('刷新统计', 'Refresh'), action: 'refresh' }] },
+  ]
+
+  // 历史区：切换历史 + 失败码统计。
+  const history = [
+    { type: 'keyValue', items: [[t('最近一次', 'Latest'), bind('lastSwitchText')], [t('本会话已切换', 'This session'), bind('switchCount')]] },
+    { type: 'text', tone: 'muted', text: bind('recordText') },
+    { type: 'list', items: bind('switchRows') },
+    { type: 'divider' },
+    { type: 'metric', label: t('冷却中', 'Cooling down'), value: bind('cooldownCount') },
+    { type: 'list', items: bind('cooldownRows') },
+    { type: 'actions', items: [{ label: t('清除冷却', 'Clear cooldowns'), action: 'clearCooldowns' }] },
+  ]
+
+  // 接入方区：谁在调本插件。
+  const consumers = [
+    { type: 'metric', label: t('接入方数量', 'Consumers'), value: bind('consumerCount') },
+    { type: 'list', items: bind('consumerRows') },
+    { type: 'actions', items: [{ label: t('刷新接入方', 'Refresh'), action: 'refresh' }] },
+  ]
+
+  // 引擎读不到时，摘要位置直接换成红条：手机上一屏就这点地方，
+  // 先让人看见「为什么所有数字都是 —」，再谈分区。
+  const header = d.engineOk === false
+    ? {
+        type: 'callout',
+        tone: 'bad',
+        text: t(
+          '读不到健康引擎。请确认 dsh-model-health 已装进同一个引擎并重启过。',
+          'Cannot reach the health engine. Make sure dsh-model-health is installed in this engine and restarted.',
+        ),
+      }
+    : { type: 'text', style: { size: 'caption' }, text: bind('autoText') }
+
   return {
     v: 2,
     type: 'stack',
     title: t('模型健康', 'Model health'),
     children: [
-      // 引擎不在时，下面每一个数字都没有意义 —— 先把它顶到最前面说清楚
-      ...(d.engineOk === false
-        ? [
-            {
-              type: 'callout',
-              tone: 'bad',
-              text: t(
-                '读不到健康引擎。请确认 dsh-model-health 已装进同一个引擎并重启过。',
-                'Cannot reach the health engine. Make sure dsh-model-health is installed in this engine and restarted.',
-              ),
-            },
-          ]
-        : []),
+      header,
       {
-        type: 'keyValue',
+        type: 'tabs',
         items: [
-          [t('自动切换', 'Auto'), bind('autoText')],
-          [t('当前模型', 'Current model'), bind('activeModel')],
-          [t('当前池', 'Pool'), bind('poolText')],
-          [t('可用 / 总数', 'Usable / total'), bind('usableText')],
-          [t('检测进度', 'Probe'), bind('probeText')],
-          [t('上次检测', 'Last check'), bind('lastRunText')],
-        ],
-      },
-      { type: 'progress', value: bind('probeRatio'), max: 1, label: bind('probeLabel'), caption: bind('probeCurrent') },
-      { type: 'callout', tone: 'info', text: bind('autoHint') },
-      ...(d.manualHint ? [{ type: 'text', tone: 'muted', text: bind('manualHint') }] : []),
-      {
-        type: 'actions',
-        items: [
-          { label: t('自动开/关', 'Toggle auto'), action: 'auto' },
-          { label: t('健康检测', 'Check now'), action: 'probe' },
-          { label: t('自动检测', 'Auto check'), action: 'autoProbe' },
-          { label: t('刷新', 'Refresh'), action: 'refresh' },
-        ],
-      },
-      {
-        type: 'accordion',
-        expanded: false,
-        items: [
-          {
-            label: t('模型（点按开关）', 'Models (tap to toggle)'),
-            children: [
-              { type: 'textField', label: t('搜索模型', 'Search'), bind: 'data.search', placeholder: t('名称或厂商', 'name or provider'), maxLength: 40 },
-              {
-                type: 'segmented',
-                label: t('排序', 'Sort'),
-                bind: 'data.sortKey',
-                options: [
-                  { label: t('档位', 'tier'), value: 'tier' },
-                  { label: t('延迟', 'latency'), value: 'latency' },
-                  { label: t('名称', 'name'), value: 'name' },
-                ],
-              },
-              {
-                type: 'segmented',
-                label: t('筛选', 'Filter'),
-                bind: 'data.filterKey',
-                options: [
-                  { label: t('全部', 'all'), value: 'all' },
-                  { label: t('可用', 'usable'), value: 'usable' },
-                  { label: t('已关', 'off'), value: 'off' },
-                ],
-              },
-              { type: 'actions', items: [{ label: t('应用搜索/排序/筛选', 'Apply'), action: 'applyView' }] },
-              { type: 'text', tone: 'muted', text: bind('viewHint') },
-              { type: 'list', items: bind('modelRows') },
-              {
-                type: 'actions',
-                items: [
-                  { label: t('全部启用', 'Enable all'), action: 'enableAll' },
-                  { label: t('全部关闭', 'Disable all'), action: 'disableAll' },
-                  { label: t('发现模型', 'Discover'), action: 'discover' },
-                ],
-              },
-            ],
-          },
-          {
-            label: t('模型池', 'Model pools'),
-            children: [
-              { type: 'text', tone: 'muted', text: t('点池名即绑定到当前会话', 'Tap a pool to bind this session') },
-              { type: 'list', items: bind('poolRows') },
-              {
-                type: 'collapsible',
-                label: t('池内模型（点按移出）', 'In pool (tap to remove)'),
-                expanded: false,
-                children: [{ type: 'list', items: bind('inPoolRows') }],
-              },
-              {
-                type: 'collapsible',
-                label: t('可加入的模型（点按加入）', 'Candidates (tap to add)'),
-                expanded: false,
-                children: [{ type: 'list', items: bind('addableRows') }],
-              },
-              {
-                type: 'form',
-                submit: 'createPool',
-                submitLabel: t('新建并绑定', 'Create + bind'),
-                children: [
-                  { type: 'textField', label: t('新池名称', 'New pool name'), bind: 'data.newName', placeholder: t('例如 省钱池', 'e.g. cheap'), maxLength: 24 },
-                ],
-              },
-              {
-                type: 'actions',
-                items: [
-                  { label: t('解绑（回默认）', 'Unbind'), action: 'unbind' },
-                  { label: t('删除当前池', 'Delete pool'), action: 'deletePool' },
-                ],
-              },
-            ],
-          },
-          {
-            label: t('功能开关', 'Switches'),
-            children: [
-              { type: 'toggle', label: t('自动切换（failover）', 'Failover'), bind: 'data.failover' },
-              { type: 'toggle', label: t('自动续写', 'Auto continue'), bind: 'data.autoContinue' },
-              { type: 'toggle', label: t('健康检测', 'Health scan'), bind: 'data.healthScan' },
-              { type: 'actions', items: [{ label: t('保存开关', 'Save'), action: 'savePrefs' }] },
-            ],
-          },
-          {
-            label: t('OpenAI 兼容桥接', 'OpenAI bridge'),
-            children: [
-              { type: 'keyValue', items: [[t('监听', 'Listening'), bind('bridgeText')], [t('失败调用', 'Failed calls'), bind('bridgeFailed')]] },
-              { type: 'metric', label: t('桥接调用', 'Bridge calls'), value: bind('bridgeCalls') },
-              { type: 'actions', items: [{ label: t('打开桥接设置', 'Bridge settings'), action: 'openBridge' }] },
-            ],
-          },
-          {
-            label: t('自动切换历史', 'Switch history'),
-            children: [
-              { type: 'keyValue', items: [[t('最近一次', 'Latest'), bind('lastSwitchText')], [t('本会话已切换', 'This session'), bind('switchCount')]] },
-              { type: 'text', tone: 'muted', text: bind('recordText') },
-              { type: 'list', items: bind('switchRows') },
-            ],
-          },
-          {
-            label: t('接入方与冷却', 'Consumers & cooldowns'),
-            children: [
-              { type: 'metric', label: t('接入方数量', 'Consumers'), value: bind('consumerCount') },
-              { type: 'list', items: bind('consumerRows') },
-              { type: 'metric', label: t('冷却中', 'Cooling down'), value: bind('cooldownCount') },
-              { type: 'list', items: bind('cooldownRows') },
-              { type: 'actions', items: [{ label: t('清除冷却', 'Clear cooldowns'), action: 'clearCooldowns' }] },
-            ],
-          },
+          { label: t('概览', 'Overview'), children: overview },
+          { label: t('模型', 'Models'), children: models },
+          { label: t('模型池', 'Pools'), children: pools },
+          { label: t('厂商', 'Providers'), children: providers },
+          { label: t('开关', 'Switches'), children: switches },
+          { label: t('桥接', 'Bridge'), children: bridge },
+          { label: t('历史', 'History'), children: history },
+          { label: t('接入方', 'Consumers'), children: consumers },
         ],
       },
     ],
@@ -481,8 +811,154 @@ export function stripText(input, locale) {
       : { text: en ? '⚡Auto·no pool' : '⚡自动·无池', icon: 'sparkle', tone: 'warn' }
   }
   if (input?.manualRecent) return { text: `✋${shortModel(model, 12)}`, icon: 'edit', tone: 'info' }
-  if (input?.flashText) return { text: shortModel(input.flashText, 24), icon: 'sparkle', tone: 'good' }
+  // 切换闪示：写成「A → B」，一眼看出从哪切到哪。上限 24 字（桥接 stripText 硬限制），
+  // 两端各留 9 字给模型名，超出用省略号，避免整条被桥接截断。
+  if (input?.switchTo) {
+    // 去掉厂商前缀再截：switch-status 的 from/to 是完整 key（provider/model，model 里还可能带斜杠），
+    // 直接截会得到 "custom-o…" 这种没信息量的串。splitKey 只切第一个斜杠，正好留下模型名。
+    // splitKey 在没有斜杠时返回 undefined（它给别处解构用），这里必须先判空 ——
+    // 否则模型名是裸名（如 "glm-5.3"）时整个 stripText 抛 TypeError，状态条直接空白。
+    const bare = (key) => {
+      const text = String(key ?? '')
+      return splitKey(text)?.modelId || text
+    }
+    // 宽度预算：桥接 stripText 硬上限 24 字（core.js sanitizeStrip → truncateChars），
+    // 超出会被硬截，所以这里自己算好。⚡(1) + from + →(1) + to ≤ 24 ⇒ 名字共 22 字。
+    // 动态分配而不是固定各 11：短名字（sn-glm-5-3-flash 15 字）能完整显示，
+    // 只有两边都超长时才按长度比例压缩，信息量最大。
+    const a = bare(input.switchFrom)
+    const b = bare(input.switchTo)
+    const budget = 22
+    let left = a
+    let right = b
+    if (a && [...a].length + [...b].length > budget) {
+      const total = [...a].length + [...b].length
+      const aLen = Math.max(6, Math.floor((budget * [...a].length) / total))
+      left = shortModel(a, aLen)
+      right = shortModel(b, budget - [...left].length)
+    } else {
+      right = shortModel(b, budget)
+    }
+    return {
+      text: left ? `⚡${left}→${right}` : `⚡${shortModel(right, budget + 1)}`,
+      icon: 'sparkle',
+      tone: 'good',
+    }
+  }
   return { text: `⚡${shortModel(model, 14)}`, icon: 'sparkle', tone: 'good' }
+}
+
+// 中英切换与数据绑定：视图里到处用，放模块级共用（按 locale 现算，不落全局开关）。
+const makeT = (locale) => {
+  const en = String(locale ?? 'zh-CN').startsWith('en')
+  return (zh, e) => (en ? e : zh)
+}
+const bind = (path) => ({ $: `data.${path}` })
+
+/**
+ * 输入框「自动」胶囊点开后的菜单模型（纯函数，test/ 直接断言）。
+ *
+ * 对齐 Web UI 的 Auto 菜单：标题 + 本会话自动切换 + 本会话模型池（跟随默认 / 每个自建池）
+ * + 受管池锁定说明。原生侧没有浮层，所以这个菜单做成一个 sheet 面板，
+ * 胶囊点按 = 打开它 —— 而不是像老版本那样点一下直接开/关，那样用户看不到自己绑了哪个池。
+ *
+ * @returns {{ title: string, subtitle: string, rows: Array<{title, subtitle, checked?, action?, disabled?}>, hint: string, callout?: {tone, text} }}
+ */
+export function autoMenu(input, locale) {
+  const en = String(locale ?? 'zh-CN').startsWith('en')
+  const auto = input?.auto === true
+  const bound = input?.bound ?? null
+  const forced = input?.forced === true
+  const poolAuto = input?.poolAuto === true
+  const activeModel = String(input?.activeModel ?? '')
+  const pools = Array.isArray(input?.pools) ? input.pools : []
+  const custom = pools.filter((pool) => pool && pool.name && pool.name !== 'session')
+
+  const rows = [
+    {
+      title: en ? 'Auto switching in this session' : '本会话自动切换',
+      subtitle: forced
+        ? (en ? 'forced by a managed pool' : '受管池强制接管')
+        : auto
+          ? (en ? 'On' : '已开启')
+          : (en ? 'Off' : '已关闭'),
+      checked: auto || forced,
+      disabled: forced,
+      action: forced ? undefined : { id: 'autoMenuToggle', args: {} },
+    },
+  ]
+
+  rows.push({
+    title: en ? 'Follow default' : '跟随默认',
+    subtitle: bound ? '' : (en ? 'default pool' : '默认池'),
+    checked: !bound,
+    action: { id: 'autoMenuPool', args: { name: '' } },
+  })
+  for (const pool of custom) {
+    rows.push({
+      title: poolLabel(pool.name, locale),
+      subtitle: `${Number(pool.count ?? 0)} ${en ? 'models' : '个模型'}${pool.autoMode ? (en ? ' · forced' : ' · 强制自动') : ''}`,
+      checked: bound === pool.name,
+      action: { id: 'autoMenuPool', args: { name: pool.name } },
+    })
+  }
+
+  const callout = forced
+    ? {
+        tone: 'warn',
+        text: en
+          ? 'This session is governed by a managed model pool. Turn off that pool’s “force auto” and “block outside models” to take control back.'
+          : '本会话被受管模型池接管。要拿回控制权，请到「模型池」关掉该池的「强制自动」和「排除池外模型」。',
+      }
+    : poolAuto && !bound
+      ? {
+          tone: 'info',
+          text: en
+            ? 'The default pool turns Auto on by default. Picking a pool here binds this session to it.'
+            : '默认池默认就会自动切换。这里选一个池，本会话就固定在该池内切换。',
+        }
+      : undefined
+
+  return {
+    title: en ? 'Auto mode (this session)' : '自动模式（本会话）',
+    subtitle: activeModel ? shortModel(activeModel, 28) : en ? 'no model yet' : '还没有模型',
+    rows,
+    hint: custom.length
+      ? en
+        ? 'A pool keeps this session switching inside it; “Follow default” resolves via the default pool.'
+        : '选中池后本会话只在该池内自动切换；「跟随默认」按默认池规则解析。'
+      : en
+        ? 'No pool yet. Create one in the Model pools tab, then come back.'
+        : '还没有模型池。可到「模型池」页签新建后回到这里选择。',
+    callout,
+  }
+}
+
+/** Auto 菜单面板的视图（v2）。行点按走 actions，勾选状态由 checked 决定。 */
+export function autoMenuView(locale) {
+  const t = makeT(locale)
+  const en = String(locale ?? 'zh-CN').startsWith('en')
+  return {
+    v: 2,
+    type: 'stack',
+    children: [
+      { type: 'text', style: { size: 'caption' }, text: bind('menuSubtitle') },
+      // 受管池 / 默认池提示：只在真有时出现，空串时 App 自动不占位。
+      { type: 'text', tone: 'muted', text: bind('menuCallout') },
+      { type: 'list', items: bind('menuRows') },
+      { type: 'text', tone: 'muted', text: bind('menuHint') },
+      {
+        type: 'actions',
+        items: [
+          { label: t('开关自动', 'Toggle auto'), action: 'autoMenuToggle' },
+          { label: t('跟随默认', 'Follow default'), action: 'autoMenuPool', args: { name: '' } },
+          { label: t('刷新', 'Refresh'), action: 'menuRefresh' },
+        ],
+      },
+      { type: 'text', tone: 'muted', text: en ? 'Pick a pool below to pin this session to it.' : '下面直接点一个池就绑定本会话。' },
+      { type: 'list', items: bind('menuPools') },
+    ],
+  }
 }
 
 export function apply(ctx) {
@@ -490,7 +966,7 @@ export function apply(ctx) {
   // 这比整个插件不注册、用户找不到入口要好判断。
   ctx.inject(['dshGo'], (ctx) => {
     const dshGo = ctx.dshGo
-    const engine = createEngine({ base: resolveBase(ctx) })
+    const engine = createEngine({ base: resolveBase(ctx), cookie: authCookie(resolveBase(ctx)) })
     const base = engine.base
 
     const sid = (scope) => String(scope?.sessionId ?? '')
@@ -498,6 +974,8 @@ export function apply(ctx) {
 
     // 视图输入（搜索 / 排序 / 筛选）的会话级记忆：action 写入，data 读取。
     const viewState = new Map()
+    // 换 Key 的二次确认窗口（同一插件实例内 4 秒）。
+    let regeneratedAt = 0
     // data 重算入口：面板 action 改完状态后要主动推新数据。
     // 只回 { refresh: true } 不够 —— 那只重取 view，data 不会再跑（历史 bug）。
     const replayers = new Map()
@@ -557,9 +1035,24 @@ export function apply(ctx) {
     }
 
     // ---------------------------------------------------------------- 胶囊：自动
+    // 胶囊只负责「打开菜单」：开关自动、绑池、看当前模型都在 mh-auto-menu 里，
+    // 跟 Web UI 的 Auto 下拉菜单对应。老版本点一下直接开/关，用户看不到自己绑了哪个池，
+    // 绑错池时也找不到地方改 —— 那才是真正的减配。
+    dshGo.openPanel = dshGo.openPanel || null
     dshGo.on('mh-auto', async (scope, event) => {
-      const sessionId = sid(scope)
       const en = String(event?.locale ?? '').startsWith('en')
+      const sessionId = sid(scope)
+      // 老 App 没有 openPanel：退化成直接开关，至少功能不丢。
+      if (typeof dshGo.openPanel !== 'function') return legacyToggleAuto(sessionId, en)
+      try {
+        await dshGo.openPanel('mh-auto-menu', sessionId ? { sessionId } : undefined)
+        return { toast: '' }
+      } catch {
+        return legacyToggleAuto(sessionId, en)
+      }
+    })
+
+    const legacyToggleAuto = async (sessionId, en) => {
       if (!sessionId) {
         // 新对话页还没有会话 ID：默认池 autoMode 开着，第一条消息发出去请求层就会接管。
         return { toast: en ? 'Auto engages after the first message' : '发出第一条消息后自动切换会自动生效' }
@@ -585,14 +1078,32 @@ export function apply(ctx) {
             ? 'Auto switching on'
             : '自动切换 · 已开启',
       }
-    })
+    }
 
     // ---------------------------------------------------------------- 状态条
     dshGo.strip('mh-status', {
       data: (scope, emit, caps) => {
         let stopped = false
         const locale = localeOf(caps)
+        // [@ 2026-12-13T13:04:00+08:00 | 状态条执行中消失,tick 异常会停掉整个 feed | 修复 | lib/index.js#L1052]
+        // 事故：会话执行中状态条不显示。桥接 core.js 的 Feed.start() 里，
+        // data() 抛错就走 this.stop('error')，feed 被整个销毁 —— 界面上一片空白。
+        // tick 里任何一个 await 抛错（会话在执行中时 sessions.get 可能拒绝、引擎重启瞬间连接被拒）
+        // 都会把状态条打死，而且不会自愈。这里整段包 try/catch：失败只跳过这一跳，下一跳照常。
         const tick = async () => {
+          if (stopped) return
+          try {
+            await tickOnce()
+          } catch (error) {
+            // 只记一次原因，别把日志刷满；下一条 tick 会重试。
+            if (!tickFailed) {
+              tickFailed = true
+              ctx.logger?.warn?.(`[model-health] 状态条取数失败（已跳过，下一跳重试）：${error?.message ?? error}`)
+            }
+          }
+        }
+        let tickFailed = false
+        const tickOnce = async () => {
           if (stopped) return
           const sessionId = sid(scope)
           const [auto, failover, scopeInfo, switchStatus] = await Promise.all([
@@ -619,12 +1130,17 @@ export function apply(ctx) {
           const flash = last && String(last.to ?? '').trim() && Date.now() - flashAt >= 0 && Date.now() - flashAt < FLASH_MS
             ? String(last.to)
             : ''
+          tickFailed = false
+          // 切换提示要写清「从谁切到谁」：只写「刚切到 X」用户不知道原来是什么，
+          // 也就看不出这次自动切换是不是自己想要的。from 取 switch-status 的 from 字段。
+          const from = last && String(last.from ?? '').trim() ? String(last.from) : ''
           emit(stripText({
             auto: auto || (bound === 'session' && !sessionId),
             activeModel,
             bound,
             manualRecent: false,
-            flashText: flash ? (locale.startsWith('en') ? `Switched to ${flash}` : `刚切到${flash}`) : '',
+            switchFrom: flash ? from : '',
+            switchTo: flash,
           }, locale))
         }
         void tick()
@@ -639,6 +1155,135 @@ export function apply(ctx) {
     })
 
     // ================================================================ 唯一面板
+    // 批量动作要按「当前筛选结果」算，跟界面同一套规则。
+    const filteredRows = async (memo) => {
+      const out = await get(`${V1}/models`)
+      const rows = Array.isArray(out.body?.models) ? out.body.models : []
+      return selectModels(rows, {
+        search: memo.search ?? '',
+        sortKey: memo.sortKey ?? 'tier',
+        filterKey: memo.filterKey ?? 'all',
+      })
+    }
+
+    // ================================================================ Auto 菜单面板（输入框胶囊点开的那个）
+    dshGo.panel('mh-auto-menu', {
+      data: (scope, emit, caps) => {
+        let stopped = false
+        const locale = localeOf(caps)
+        const refresh = async () => {
+          const sessionId = sid(scope)
+          const [scopeInfo, pools, failover] = await Promise.all([
+            sessionId ? get(`${API}/pet-scope`, { sessionId }) : Promise.resolve({ body: null }),
+            get(`${API}/pools`),
+            get(`${API}/failover`),
+          ])
+          if (stopped) return
+          const bound = scopeInfo.body?.pool ?? null
+          const list = Array.isArray(pools.body?.pools) ? pools.body.pools : []
+          const custom = list.filter((pool) => pool && pool.name && pool.name !== 'session')
+          const boundPool = list.find((pool) => pool.name === bound) ?? null
+          const pins = Array.isArray(failover.body?.pins) ? failover.body.pins : []
+          const pin = sessionId ? pins.find((item) => item.sessionId === sessionId) : null
+          const pinModel = pin?.route ? (pin.route.includes('/') ? pin.route.split('/').slice(1).join('/') : pin.route) : null
+          const activeModel = pinModel || (await readSessionModel(ctx, sessionId))
+          if (stopped) return
+          const auto = await readAuto(sessionId)
+          if (stopped) return
+          const en = locale.startsWith('en')
+          const menu = autoMenu(
+            {
+              auto: auto || (!sessionId && list.find((pool) => pool.name === 'session')?.autoMode === true),
+              bound,
+              // 受管池：池开了「强制自动」或「排除池外模型」，本会话拿不回控制权。
+              forced: boundPool ? boundPool.autoMode === true || boundPool.enforce === true : false,
+              poolAuto: list.find((pool) => pool.name === 'session')?.autoMode === true,
+              activeModel,
+              pools: list,
+            },
+            locale,
+          )
+          const rows = menu.rows.map((row) => ({
+            title: row.title,
+            subtitle: row.subtitle || '',
+            trailing: row.checked ? (en ? '✓' : '✓') : '',
+            tone: row.disabled ? 'muted' : undefined,
+            action: row.action ? { id: row.action.id, args: row.action.args } : undefined,
+          }))
+          const poolRows = custom.map((pool) => ({
+            title: poolLabel(pool.name, locale),
+            subtitle: `${Number(pool.count ?? 0)} ${en ? 'models' : '个模型'}${pool.autoMode ? (en ? ' · forced' : ' · 强制自动') : ''}`,
+            trailing: bound === pool.name ? '✓' : '',
+            action: { id: 'autoMenuPool', args: { name: pool.name } },
+          }))
+          emit({
+            menuSubtitle: menu.subtitle,
+            menuRows: rows,
+            menuHint: menu.hint,
+            // 空字符串照常显示会让 App 留一个空行；提示不存在时明说「无额外限制」。
+            menuCallout: menu.callout?.text ?? (en ? 'No pool restriction on this session.' : '本会话没有额外的池限制。'),
+            menuPools: poolRows,
+          })
+        }
+        void refresh()
+        let timer = null
+        const schedule = () => {
+          if (stopped) return
+          timer = setTimeout(() => void refresh().finally(schedule), IDLE_MS)
+        }
+        schedule()
+        return () => {
+          stopped = true
+          if (timer) clearTimeout(timer)
+        }
+      },
+      view: (_scope, caps) => autoMenuView(localeOf(caps)),
+      actions: {
+        // 开关本会话自动切换：开的时候顺手保证有池可切（跟胶囊老逻辑一致）。
+        autoMenuToggle: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const sessionId = sid(scope)
+          if (!sessionId) return { toast: en ? 'Send one message first' : '先发一条消息再开自动' }
+          const before = await readAuto(sessionId)
+          if (before) {
+            const out = await setAuto(sessionId, false)
+            if (!out.ok) return { toast: out.body?.error || (en ? 'Auto switch unavailable' : '自动开关不可用') }
+            bump(sessionId)
+            return { toast: en ? 'Auto switching off' : '自动切换 · 已关闭', refresh: true }
+          }
+          const pool = await ensurePoolForAuto(sessionId)
+          if (!pool.ok) return { toast: pool.error }
+          const out = await setAuto(sessionId, true)
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Auto switch unavailable' : '自动开关不可用') }
+          bump(sessionId)
+          return {
+            toast: pool.changed
+              ? (en ? `Auto on · bound ${pool.bound}` : `自动已开 · 绑定「${pool.bound}」`)
+              : (en ? 'Auto switching on' : '自动切换 · 已开启'),
+            refresh: true,
+          }
+        },
+        // 绑定 / 解绑本会话的池；name 为空 = 跟随默认。
+        autoMenuPool: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const sessionId = sid(scope)
+          if (!sessionId) return { toast: en ? 'Send one message first' : '先发一条消息再选池' }
+          const name = String(event?.value?.name ?? '')
+          const out = name ? await post(`${V1}/bind`, { sessionId, pool: name }) : await post(`${V1}/bind`, { sessionId, pool: null })
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Bind failed' : '绑定失败') }
+          bump(sessionId)
+          return {
+            toast: name ? (en ? `Bound ${name}` : `已绑定「${name}」`) : (en ? 'Following default' : '已跟随默认'),
+            refresh: true,
+          }
+        },
+        menuRefresh: async (_scope, event) => ({
+          toast: String(event?.locale ?? '').startsWith('en') ? 'Refreshed' : '已刷新',
+          refresh: true,
+        }),
+      },
+    })
+
     dshGo.panel('mh-panel', {
       data: (scope, emit, caps) => {
         let stopped = false
@@ -678,8 +1323,28 @@ export function apply(ctx) {
           const poolDetail = currentPool ? await get(`${API}/pools`, { name: currentPool }) : { body: null }
           if (stopped) return
 
+          // 每个池的「可用/总数」：池列表接口只给规模，可用数要逐池读快照。
+          // 池数量很少（个位数），并行查一遍，本机回环 1~3ms 一次。
+          const poolNames = (Array.isArray(pools.body?.pools) ? pools.body.pools : []).map((p) => p.name).filter(Boolean)
+          const poolStats = {}
+          if (poolNames.length > 0) {
+            const snapshots = await Promise.all(
+              poolNames.map(async (name) => [name, name === currentPool ? poolDetail : await get(`${API}/pools`, { name })]),
+            )
+            if (stopped) return
+            for (const [name, snap] of snapshots) {
+              const body = snap?.body ?? {}
+              const selected = Array.isArray(body.selected) ? body.selected : []
+              const available = Array.isArray(body.available) ? body.available : []
+              poolStats[name] = { total: selected.length, available: available.length }
+            }
+          }
+
           const data = composePanel(
-            { status, state, prefs, pools, models, consumers, failover, bridge, bridgeStats, switchStatus, poolDetail, auto, activeModel },
+            // [@ 2026-12-13T12:37:00+08:00 | scope 漏传,当前池恒显示默认 | 修复 | lib/index.js#L1218]
+            // 事故：scopeInfo 拉到了却忘了传，composePanel 里 current = input?.scope?.body?.pool 永远是 null
+            // ⇒「当前池」恒为「默认（全部可用）」、池行上永远没有「当前」标记，用户点完池不知道有没有生效。
+            { status, state, prefs, pools, models, consumers, failover, bridge, bridgeStats, switchStatus, poolDetail, poolStats, scope: scopeInfo, auto, activeModel },
             { locale, memo },
           )
           // 两条链路任一开始跑就切 2s 快刷，进度条才看得见在动。
@@ -836,6 +1501,37 @@ export function apply(ctx) {
           bump(sessionId)
           return { toast: en ? `Deleted ${target}` : `已删除「${target}」`, refresh: true }
         },
+        // 批量版：作用在「当前筛选结果」上，跟 Web UI 的批量按钮语义一致。
+        addFiltered: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const sessionId = sid(scope)
+          const info = await get(`${API}/pet-scope`, sessionId ? { sessionId } : undefined)
+          const name = info.body?.pool ?? null
+          if (!name) return { toast: en ? 'Bind a custom pool first' : '先绑定一个自建池' }
+          const memo = viewState.get(sessionId) ?? {}
+          const rows = await filteredRows(memo)
+          const keys = rows.filter((row) => row.inPool !== true && row.enabled !== false).map((row) => row.key)
+          if (!keys.length) return { toast: en ? 'Nothing to add' : '没有可加入的模型' }
+          const out = await post(`${API}/pools`, { name, add: keys })
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Add failed' : '加入失败') }
+          bump(sessionId)
+          return { toast: en ? `Added ${keys.length}` : `已加入 ${keys.length} 个`, refresh: true }
+        },
+        removeFiltered: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const sessionId = sid(scope)
+          const info = await get(`${API}/pet-scope`, sessionId ? { sessionId } : undefined)
+          const name = info.body?.pool ?? null
+          if (!name) return { toast: en ? 'Default pool keeps every model' : '默认池不能移出' }
+          const memo = viewState.get(sessionId) ?? {}
+          const rows = await filteredRows(memo)
+          const keys = rows.filter((row) => row.inPool === true).map((row) => row.key)
+          if (!keys.length) return { toast: en ? 'Nothing to remove' : '没有可移出的模型' }
+          const out = await post(`${API}/pools`, { name, remove: keys })
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Remove failed' : '移出失败') }
+          bump(sessionId)
+          return { toast: en ? `Removed ${keys.length}` : `已移出 ${keys.length} 个`, refresh: true }
+        },
         addToPool: async (scope, event) => {
           const en = String(event?.locale ?? '').startsWith('en')
           const sessionId = sid(scope)
@@ -876,8 +1572,152 @@ export function apply(ctx) {
           bump(sid(scope))
           return { toast: en ? 'Saved' : '开关已保存', refresh: true }
         },
-        // 桥接设置就在本页「OpenAI 兼容桥接」这一组里，按钮只负责把它推到眼前
+        // 桥接设置现在是面板自己的「桥接」分区，这个动作只负责切过去看一眼。
         openBridge: () => ({ refresh: true }),
+
+        // ---------------------------------------------------------------- 池设置
+        flipPoolFlag: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const sessionId = sid(scope)
+          const flag = String(event?.value?.poolFlag ?? 'autoMode')
+          const info = await get(`${API}/pet-scope`, sessionId ? { sessionId } : undefined)
+          const name = info.body?.pool ?? null
+          if (!name) {
+            return { toast: en ? 'The default pool has no flags' : '默认池没有这几项设置' }
+          }
+          const detail = await get(`${API}/pools`, { name })
+          const body = detail.body ?? {}
+          const patch = { name }
+          if (flag === 'autoMode') patch.autoMode = body.autoMode !== true
+          else if (flag === 'enforce') patch.enforce = body.enforce !== true
+          else if (flag === 'tierLock') patch.tierLock = body.tierLock === 'off' ? 'prefer' : 'off'
+          else return { toast: en ? 'Unknown flag' : '未知设置项' }
+          const out = await post(`${API}/pools`, patch)
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Save failed' : '保存失败') }
+          bump(sessionId)
+          const label = flag === 'autoMode' ? (en ? 'pool auto' : '池自动') : flag === 'enforce' ? (en ? 'enforce' : '强制') : (en ? 'tier lock' : '限档位')
+          return { toast: `${label} ${en ? 'saved' : '已保存'}`, refresh: true }
+        },
+
+        // ---------------------------------------------------------------- 桥接
+        toggleBridge: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const cur = await get(`${API}/bridge/config`)
+          const enabled = cur.body?.enabled !== false
+          const out = await post(`${API}/bridge/config`, { enabled: !enabled })
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Bridge unavailable' : '桥接不可用') }
+          bump(sid(scope))
+          return { toast: !enabled ? (en ? 'Bridge started' : '桥接已启动') : en ? 'Bridge stopped' : '桥接已关闭', refresh: true }
+        },
+        saveBridge: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const raw = event?.value?.bridgePortText
+          const port = Number(raw)
+          if (!Number.isInteger(port) || port < 0 || port > 65535) return { toast: en ? 'Port 0–65535' : '端口要 0–65535' }
+          const out = await post(`${API}/bridge/config`, { port })
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Port change failed' : '端口修改失败') }
+          const sessionId = sid(scope)
+          const memo = viewState.get(sessionId) ?? {}
+          memo.bridgePortText = String(out.body?.port ?? port)
+          viewState.set(sessionId, memo)
+          bump(sessionId)
+          return { toast: en ? `Port ${out.body?.port ?? port}` : `端口 ${out.body?.port ?? port}`, refresh: true }
+        },
+        toggleBridgeLan: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const cur = await get(`${API}/bridge/config`)
+          const on = cur.body?.lan?.enabled === true
+          const out = await post(`${API}/bridge/config`, { lanEnabled: !on })
+          if (!out.ok) return { toast: out.body?.error || (en ? 'LAN toggle failed' : '局域网开关失败') }
+          bump(sid(scope))
+          return { toast: !on ? (en ? 'LAN relay on' : '局域网中继已开启') : en ? 'LAN relay off' : '局域网中继已关闭', refresh: true }
+        },
+        saveBridgeLan: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const port = Number(event?.value?.bridgeLanPortText)
+          if (!Number.isInteger(port) || port < 0 || port > 65535) return { toast: en ? 'Port 0–65535' : '端口要 0–65535' }
+          const out = await post(`${API}/bridge/config`, { lanPort: port })
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Port change failed' : '端口修改失败') }
+          const sessionId = sid(scope)
+          const memo = viewState.get(sessionId) ?? {}
+          memo.bridgeLanPortText = String(out.body?.lan?.port ?? port)
+          viewState.set(sessionId, memo)
+          bump(sessionId)
+          return { toast: en ? `LAN port ${out.body?.lan?.port ?? port}` : `局域网端口 ${out.body?.lan?.port ?? port}`, refresh: true }
+        },
+        // 复制一律现取一次配置：面板数据里只放掩码，完整 Key 不随 emit 下发。
+        copyBridgeUrl: async (_scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const cur = await get(`${API}/bridge/config`)
+          const url = String(cur.body?.baseUrl ?? '')
+          if (!url) return { toast: en ? 'Not listening yet' : '还没监听，先启动桥接' }
+          return { copy: url, toast: en ? 'URL copied' : '地址已复制' }
+        },
+        copyBridgeKey: async (_scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const cur = await get(`${API}/bridge/config`)
+          const key = String(cur.body?.key ?? '')
+          if (!key) return { toast: en ? 'No key yet' : '还没有 Key' }
+          return { copy: key, toast: en ? 'Key copied' : 'Key 已复制' }
+        },
+        copyBridgeCurl: async (_scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const cur = await get(`${API}/bridge/config`)
+          const cfg = cur.body ?? {}
+          const base = String(cfg.baseUrl || `http://127.0.0.1:${cfg.boundPort || cfg.port || 19387}/v1`)
+          const stats = (await get(`${API}/bridge/stats`)).body ?? {}
+          const model = String(stats.lastModel || 'auto').split('/').pop() || 'auto'
+          const sample = [
+            `curl ${base}/chat/completions \\`,
+            '  -H "authorization: Bearer <API KEY>" \\',
+            '  -H "content-type: application/json" \\',
+            `  -d '{"model":"${model}","messages":[{"role":"user","content":"hi"}]}'`,
+          ].join('\n')
+          return { copy: sample, toast: en ? 'Example copied' : '示例已复制' }
+        },
+        copyBridgeLanUrl: async (_scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const cur = await get(`${API}/bridge/config`)
+          const url = String(cur.body?.lan?.baseUrl ?? '')
+          if (!url) return { toast: en ? 'LAN relay is off' : '局域网中继没开' }
+          return { copy: url, toast: en ? 'LAN URL copied' : '局域网地址已复制' }
+        },
+        // 换 Key 会把已经接了外部应用的地方全部弄断，跟 Web UI 一样要点两次。
+        regenBridgeKey: async (_scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const now = Date.now()
+          if (now - regeneratedAt > 4_000) {
+            regeneratedAt = now
+            return { toast: en ? 'Tap again within 4s to replace the key' : '4 秒内再点一次才换 Key' }
+          }
+          regeneratedAt = 0
+          const out = await post(`${API}/bridge/config`, { regenerate: 'local' })
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Regenerate failed' : '更换失败') }
+          return { toast: en ? 'New key generated' : '已换新 Key，记得更新接入方', refresh: true }
+        },
+        testBridge: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const out = await post(`${API}/bridge/test`, {})
+          if (!out.ok) return { toast: out.body?.error || (en ? 'Bridge test failed' : '桥接没测通') }
+          const model = out.body?.model ? shortModel(out.body.model, 24) : ''
+          bump(sid(scope))
+          return { toast: model ? (en ? `ok · ${model}` : `通了 · ${model}`) : en ? 'ok' : '通了', refresh: true }
+        },
+
+        // ---------------------------------------------------------------- 厂商
+        pullProvider: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const providerId = String(event?.value?.providerId ?? '')
+          if (!providerId) return { toast: en ? 'Unknown provider' : '厂商名缺失' }
+          const pull = await post(`${API}/discover`, { providerId })
+          const outcome = (Array.isArray(pull.body?.results) ? pull.body.results : []).find((r) => r.providerId === providerId) ?? {}
+          if (outcome.error) return { toast: String(outcome.error).slice(0, 40) }
+          const test = await post(`${API}/test`, { providerId })
+          bump(sid(scope))
+          if (!test.ok) return { toast: test.body?.error || (en ? 'Test failed' : '检测失败') }
+          const pulled = outcome.configured !== undefined ? (en ? `pulled ${outcome.configured}` : `拉到 ${outcome.configured} 个`) : ''
+          return { toast: pulled ? `${providerId} · ${pulled}` : `${providerId} ${en ? 'testing' : '开始检测'}`, refresh: true }
+        },
         clearCooldowns: async (scope, event) => {
           const en = String(event?.locale ?? '').startsWith('en')
           const out = await post(`${API}/failover`, { clear: true })
@@ -897,6 +1737,16 @@ export function apply(ctx) {
           bump(sessionId)
           return { toast: en ? 'Applied' : '已应用', refresh: true }
         },
+        moreModels: async (scope, event) => {
+          const en = String(event?.locale ?? '').startsWith('en')
+          const sessionId = sid(scope)
+          const memo = viewState.get(sessionId) ?? {}
+          const cur = Math.min(50, Math.max(10, Number(memo.modelLimit ?? 10) || 10))
+          memo.modelLimit = Math.min(50, cur + 10)
+          viewState.set(sessionId, memo)
+          bump(sessionId)
+          return { toast: en ? `Showing ${memo.modelLimit}` : `已显示 ${memo.modelLimit} 个`, refresh: true }
+        },
         refresh: () => ({ refresh: true }),
       },
     })
@@ -915,12 +1765,55 @@ function safeGet(ctx, name) {
   }
 }
 
+
+const b64url = (buf) => Buffer.from(buf).toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '')
+const unb64url = (str) => {
+  const pad = '='.repeat((4 - (str.length % 4)) % 4)
+  return Buffer.from(String(str).replaceAll('-', '+').replaceAll('_', '/') + pad, 'base64')
+}
+
+// 宿主用 dsh-client-connection 的 browser-session 秘钥签一个 authority 作用域的 cookie；
+// 插件走 HTTP 调引擎时必须带同一个，否则 401。秘钥在 .credentials.yaml 的
+// `client-connection/browser-session` 记录里，和第三方平台 token 里的 secret 不是一回事。
+function readSigningSecret() {
+  try {
+    const text = readFileSync(join(homedir(), '.dsh', '.credentials.yaml'), 'utf8')
+    const lines = text.split('\n')
+    for (let i = 0; i < lines.length; i += 1) {
+      if (!lines[i].includes('client-connection/browser-session')) continue
+      for (let j = i; j < Math.min(i + 8, lines.length); j += 1) {
+        const m = lines[j].match(/^\s*secret:\s*([A-Za-z0-9_-]+)\s*$/u)
+        if (!m) continue
+        const secret = unb64url(m[1])
+        return secret.length === 32 ? secret : null
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+let cachedCookie = { key: '', value: '' }
+
+function authCookie(base) {
+  const authority = new URL(base).host
+  const now = Date.now()
+  if (cachedCookie.key === authority && cachedCookie.expiresAt > now) return cachedCookie.value
+  const secret = readSigningSecret()
+  if (!secret) return ''
+  const payload = { version: 1, authority, issuedAt: now, expiresAt: now + 86_400_000 }
+  const body = b64url(Buffer.from(JSON.stringify(payload), 'utf8'))
+  const sig = b64url(createHmac('sha256', secret).update(body).digest())
+  const value = `dsh-auth-${b64url(createHash('sha256').update(authority).digest())}=v1.${body}.${sig}`
+  cachedCookie = { key: authority, value, expiresAt: payload.expiresAt }
+  return value
+}
+
 function resolveBase(ctx) {
-  // 端口可以按宿主改：DSH_MODEL_HEALTH_PORT 优先，其次读 webServer 的监听地址。
+  // 引擎固定监听 3080；ctx.get('webServer') 在 dsh-go 宿主里拿不到（fiber 隔离），
+  // 不能靠它解析，否则落回 19387 这个不存在的端口，所有请求都 401。
   const fromEnv = Number(process.env.DSH_MODEL_HEALTH_PORT)
   if (Number.isFinite(fromEnv) && fromEnv > 0) return `http://${HOST}:${Math.trunc(fromEnv)}`
-  const ws = safeGet(ctx, 'webServer')
-  const port = Number(ws?.port ?? ws?.server?.address?.()?.port)
-  if (Number.isFinite(port) && port > 0) return `http://${HOST}:${Math.trunc(port)}`
-  return `http://${HOST}:${DEFAULT_PORT}`
+  return `http://${HOST}:3080`
 }

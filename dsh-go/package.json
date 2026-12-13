@@ -11,9 +11,6 @@
     "directory": "dsh-go"
   },
   "main": "lib/index.js",
-  "dependencies": {
-    "dsh-model-health": "file:.."
-  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -25,21 +22,54 @@
   },
   "dshGo": {
     "v": 1,
-    "title": { "zh": "模型健康", "en": "Model health" },
+    "title": {
+      "zh": "模型健康",
+      "en": "Model health"
+    },
     "icon": "chart",
     "contributes": {
       "composer.actions": [
-        { "id": "mh-auto", "label": { "zh": "自动", "en": "Auto" }, "icon": "sparkle" }
+        {
+          "id": "mh-auto",
+          "label": {
+            "zh": "自动",
+            "en": "Auto"
+          },
+          "icon": "sparkle"
+        }
       ],
       "composer.strip": [
-        { "id": "mh-status", "icon": "chart", "panel": "mh-panel" }
+        {
+          "id": "mh-status",
+          "icon": "chart",
+          "panel": "mh-panel"
+        }
       ],
       "panels": [
         {
           "id": "mh-panel",
-          "title": { "zh": "模型健康", "en": "Model health" },
+          "title": {
+            "zh": "模型健康",
+            "en": "Model health"
+          },
           "icon": "chart",
-          "placement": ["session.tab", "plugin"]
+          "placement": [
+            "session.tab",
+            "plugin"
+          ]
+        },
+        {
+          "id": "mh-auto-menu",
+          "title": {
+            "zh": "自动模式",
+            "en": "Auto mode"
+          },
+          "icon": "sparkle",
+          "placement": [
+            "chat.panel",
+            "plugin"
+          ],
+          "presentation": "sheet"
         }
       ]
     }

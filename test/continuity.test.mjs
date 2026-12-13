@@ -297,6 +297,88 @@ test('resetOnDowngrade=true 可精确回退成旧行为（模型一变就清零�
   assert.equal(ac.stats.downgrades, 0)
 })
 
+// ---------------------------------------------------------------- E 错误轮硬上限
+
+// 2026-12-13 事故（session-c66b5a8e）：每轮 turn/end 都是 MODEL_SWITCH_COMPACTION_FAILED，
+// failover 随即切一次模型，model/selection 落盘后 judgeSwitch 因信息缺失返回 unknown，
+// 旧代码把 unknown 也当成「新开始」清零 ⇒ count 恒为 1，2 次上限形同虚设，任务无限续下去。
+// 日志实证：turn 53→57 每条 injected 的 count 都是 1。
+const errEnd = (turn) => ({
+  type: 'turn/end',
+  data: { turn, reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED', message: 'compaction failed' } } },
+  seq: 100 + turn,
+  time: 100 + turn,
+})
+
+function errorLoopHarness(sessionId, { onInject } = {}) {
+  const { ctx, emit } = makeAutoContext()
+  const session = { id: sessionId, snapshotEvents: () => [] }
+  const sent = []
+  const agent = {
+    status: 'idle',
+    followup: (message) => {
+      sent.push(message)
+      if (onInject) onInject(sent.length)
+    },
+  }
+  ctx.get = (name) => (name === 'agents' ? { get: (id) => (id === sessionId ? agent : undefined) } : undefined)
+  return { ctx, emit, session, sent, agent }
+}
+
+test('信息不足的模型切换不再清零续写预算（unknown ≠ 升级）', async () => {
+  const { ctx, emit, session } = errorLoopHarness('s20')
+  const ac = createAutoContinue(ctx, { makeMessage: (input) => ({ ...input }), noDiag: true })
+  emit(session, { ...human('跑完这个任务'), seq: 10, time: 10 })
+  emit(session, { type: 'model/selection', data: { provider: 'x', model: 'y' }, seq: 11, time: 11 })
+  // 模型信息全缺 ⇒ judgeSwitch 返回 unknown；旧代码在这里 resetChain
+  emit(session, { type: 'model/selection', data: { provider: 'p', model: 'q' }, seq: 12, time: 12 })
+  const note = ac.recent.find((item) => item.action === 'switch-unknown-keep-budget')
+  assert.ok(note, 'unknown 切换必须留痕，不能再静默清零')
+  assert.equal(ac.stats.upgraded, 0, 'unknown 不能被算成升级')
+  assert.equal(ac.stats.reset, 0, 'unknown 切换不允许清零')
+})
+
+test('错误轮硬上限：模型切换清零 count 也拦不住循环时，必须自己停下', async () => {
+  const sessionId = 's21'
+  const { ctx, emit, session, sent } = errorLoopHarness(sessionId)
+  const ac = createAutoContinue(ctx, { makeMessage: (input) => ({ ...input }), noDiag: true })
+  ac.update({ maxErrorTurns: 3, maxContinuations: 2 })
+
+  emit(session, { ...human('把这个跑完'), seq: 10, time: 10 })
+  // 每轮：错误结束 → 切一次模型（模拟 failover）→ 继续
+  for (let turn = 1; turn <= 6; turn += 1) {
+    emit(session, errEnd(turn))
+    await sleep(60)
+    emit(session, { type: 'model/selection', data: { provider: `p${turn}`, model: `m${turn}` }, seq: 200 + turn, time: 200 + turn })
+  }
+  await sleep(1200)
+
+  const hard = ac.recent.filter((item) => item.action === 'error-capped-hard')
+  assert.equal(hard.length, 1, `硬上限必须触发且只触发一次，实际 ${hard.length}`)
+  assert.ok(hard[0].errorTurns > 3, `errorTurns 应超过上限，实际 ${hard[0].errorTurns}`)
+  assert.equal(ac.stats.errorCappedHard, 1)
+  // 触发之后不允许再补发：注入次数必须停在硬上限附近，不能跑满 6 轮
+  assert.ok(sent.length <= 4, `硬上限后不许继续补发，实际补发 ${sent.length} 次`)
+})
+
+test('硬上限触发后，正常收尾能把错误轮计数清零（用户接管即翻篇）', async () => {
+  const { ctx, emit, session, sent } = errorLoopHarness('s22')
+  const ac = createAutoContinue(ctx, { makeMessage: (input) => ({ ...input }), noDiag: true })
+  ac.update({ maxErrorTurns: 1, maxContinuations: 9 })
+  emit(session, { ...human('任务'), seq: 1, time: 1 })
+  emit(session, errEnd(1))
+  await sleep(700)
+  emit(session, errEnd(2))
+  await sleep(200)
+  assert.equal(ac.stats.errorCappedHard, 1, '连续第 2 轮失败就该触发硬上限')
+  const before = sent.length
+  // 正常收尾 = 这条链翻篇，计数回到 0，下一轮错误还能接续
+  emit(session, { type: 'turn/end', data: { turn: 3, reason: { kind: 'done' } }, seq: 90, time: 90 })
+  emit(session, errEnd(4))
+  await sleep(700)
+  assert.ok(sent.length > before, '正常收尾后错误轮应能重新接续')
+})
+
 // ---------------------------------------------------------------- C failover pick
 
 function makeFailover({ catalog, rank, settings = {}, resolveModelInfo } = {}) {

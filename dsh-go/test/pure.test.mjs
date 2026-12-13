@@ -9,6 +9,7 @@ import {
   isDefaultPool,
   poolLabel,
   shortModel,
+  selectModels,
 } from '../lib/index.js'
 
 test('TIER_RANK 与引擎保持一致', () => {
@@ -73,4 +74,137 @@ test('panelView 引擎不可用时置顶 callout', () => {
 test('stripText 未开自动', () => {
   const out = stripText({ auto: false }, 'zh-CN')
   assert.equal(out.text, '○手动·已关闭')
+})
+
+test('stripText 切换闪示写成 A→B，且绝不超桥接 24 字上限', () => {
+  const cases = [
+    ['raccoon/sn-glm-5-3-flash', 'sensenova/sensenova-6.8-flash'],
+    ['custom-openrouter/nvidia/nemotron-3.5-super-vl:free', 'custom-sensenova/deepseek-flash'],
+    ['buddy/deepseek-v4.1-flash-1017', 'trae/doubao-2.0-mini'],
+  ]
+  for (const [from, to] of cases) {
+    const out = stripText({ auto: true, activeModel: to, switchFrom: from, switchTo: to }, 'zh-CN')
+    assert.ok([...out.text].length <= 24, `超长：${out.text}`)
+    assert.match(out.text, /→/, '必须看得出从哪切到哪')
+    assert.equal(out.icon, 'sparkle')
+  }
+  // 裸模型名（无 provider 前缀）不能抛错 —— splitKey 对这种 key 返回 undefined
+  const bare = stripText({ auto: true, activeModel: 'glm-5.3', switchFrom: 'glm-5.3', switchTo: 'deepseek-flash' }, 'zh-CN')
+  assert.match(bare.text, /glm-5\.3→deepseek-flash/)
+  // 只有 to 时也要有内容
+  const only = stripText({ auto: true, activeModel: 'x', switchTo: 'custom-sensenova/deepseek-flash' }, 'zh-CN')
+  assert.match(only.text, /deepseek-flash/)
+})
+
+// ---------------------------------------------------------------- 面板结构（适配 dsh-go 原生界面）
+
+const engineUp = () => ({
+  status: {},
+  state: { body: { totals: { total: 2, enabled: 2, ok: 2 }, providers: [] } },
+  prefs: { body: { prefs: { failover: true, autoContinue: true, healthScan: true } } },
+  pools: { body: { pools: [{ name: 'session', label: '默认池', default: true, count: 2 }] } },
+  models: {
+    body: {
+      models: [
+        { key: 'a/one', provider: 'a', model: 'one', name: 'one', tier: 'strong', latencyMs: 10, enabled: true, usable: true },
+        { key: 'a/two', provider: 'a', model: 'two', name: 'two', tier: 'light', latencyMs: 20, enabled: true, usable: true },
+      ],
+    },
+  },
+  consumers: { body: { consumers: [] } },
+  failover: { body: { stats: {}, cooldowns: [], pins: [] } },
+  bridge: { body: {} },
+  bridgeStats: { body: {} },
+  switchStatus: { body: { history: [] } },
+  poolDetail: { body: null },
+  auto: true,
+  activeModel: 'one',
+})
+
+test('面板分区齐全：8 个 tab，标题固定', () => {
+  const view = panelView(undefined, 'zh-CN')
+  const tabs = view.children[1]
+  assert.equal(tabs.type, 'tabs')
+  assert.deepEqual(
+    tabs.items.map((item) => item.label),
+    ['概览', '模型', '模型池', '厂商', '开关', '桥接', '历史', '接入方'],
+  )
+})
+
+test('面板每个绑定都能在 data 里取到值（没有空绑定 → 不显示「—」）', () => {
+  const data = composePanel(engineUp(), { locale: 'zh-CN', memo: {} })
+  const paths = []
+  const walk = (n) => {
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) return n.forEach(walk)
+    if (typeof n.$ === 'string') paths.push(n.$.replace(/^data\./, ''))
+    for (const [k, v] of Object.entries(n)) if (k !== '$') walk(v)
+  }
+  walk(panelView(undefined, 'zh-CN'))
+  const missing = paths.filter((p) => {
+    const v = p.split('.').reduce((o, key) => (o == null ? o : o[key]), data)
+    return v === undefined || v === null || v === ''
+  })
+  assert.deepEqual(missing, [])
+})
+
+test('面板输入控件的绑定字段都在 data 里（否则写完读不回）', () => {
+  const data = composePanel(engineUp(), { locale: 'zh-CN', memo: {} })
+  const binds = []
+  const walk = (n) => {
+    if (!n || typeof n !== 'object') return
+    if (Array.isArray(n)) return n.forEach(walk)
+    if (typeof n.bind === 'string') binds.push(n.bind.replace(/^data\./, ''))
+    for (const [k, v] of Object.entries(n)) if (k !== 'bind') walk(v)
+  }
+  walk(panelView(undefined, 'zh-CN'))
+  assert.deepEqual(binds.filter((p) => data[p] === undefined), [])
+})
+
+test('桥接区给出可直接粘走的调用示例', () => {
+  const data = composePanel(
+    {
+      ...engineUp(),
+      bridge: { body: { baseUrl: 'http://127.0.0.1:19387/v1', boundPort: 19387 } },
+      bridgeStats: { body: { lastModel: 'codearts/GLM-5.1' } },
+    },
+    { locale: 'zh-CN', memo: {} },
+  )
+  assert.match(data.bridgeCurl, /chat\/completions/)
+  assert.match(data.bridgeCurl, /"model":"GLM-5\.1"/)
+})
+
+test('模型行带上下文窗口与失败原因', () => {
+  const input = engineUp()
+  input.state.body.providers = [
+    { id: 'a', name: 'A', models: [{ id: 'one', contextWindow: 131072, state: 'ok' }] },
+  ]
+  input.models.body.models[1].message = 'no usable credential'
+  const data = composePanel(input, { locale: 'zh-CN', memo: {} })
+  assert.match(data.modelRows[0].subtitle, /窗口 128K/)
+  assert.match(data.modelRows[1].subtitle, /no usable credential/)
+})
+
+test('池设置开关写进 data，默认池不带 flag', () => {
+  const input = engineUp()
+  input.poolDetail = { body: { name: 'cheap', autoMode: false, enforce: true, tierLock: 'off', selected: [], candidates: [] } }
+  const data = composePanel(input, { locale: 'zh-CN', memo: {} })
+  assert.equal(data.poolAutoText, '关')
+  assert.equal(data.poolEnforceText, '开')
+  assert.equal(data.poolTierText, '关')
+})
+
+test('selectModels 与界面筛选/排序一致', () => {
+  const rows = [
+    { key: 'a/1', provider: 'a', model: '1', name: 'one', tier: 'strong', usable: true, inPool: true },
+    { key: 'a/2', provider: 'a', model: '2', name: 'two', tier: 'light', usable: false, inPool: false, enabled: false },
+    { key: 'b/3', provider: 'b', model: '3', name: 'three', tier: 'weak', usable: true, inPool: false },
+  ]
+  // 档位降序：strong(5) > light(2) > weak(1)
+  assert.deepEqual(selectModels(rows, { sortKey: 'tier' }).map((r) => r.key), ['a/1', 'a/2', 'b/3'])
+  assert.deepEqual(selectModels(rows, { filterKey: 'usable' }).map((r) => r.key), ['a/1', 'b/3'])
+  assert.deepEqual(selectModels(rows, { filterKey: 'off' }).map((r) => r.key), ['a/2'])
+  // 出池筛选按档位排序（strong > light > weak）
+  assert.deepEqual(selectModels(rows, { filterKey: 'out' }).map((r) => r.key), ['a/2', 'b/3'])
+  assert.deepEqual(selectModels(rows, { search: 'b' }).map((r) => r.key), ['b/3'])
 })
