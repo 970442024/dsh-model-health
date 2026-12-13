@@ -252,7 +252,12 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
     // 连接状态：面板顶部永远先说清「引擎在不在」，否则后面的数字都是假的
     // 引擎的 /state 是裸对象（没有 ok 字段），只有 HTTP 层失败时才拿不到 totals。
     // 之前用 state.ok===true 判定，永远 false —— 面板整体空、按钮全失效的根因。
-    engineOk: input?.state?.ok === true || (input?.state?.status === 200 && Boolean(input?.state?.body?.totals)),
+    // [@ 2026-12-13T14:57:00+08:00 | 首帧 /state 未到就判引擎离线 | 修复 | lib/index.js#L255]
+    // 分两批取数后，首帧只有 /v1/status（回环 58ms）没有 /state（冷启动 1s+）。
+    // /v1/status 带 ok:true，用它兜住首帧，避免面板闪一下「引擎未连接」。
+    engineOk: input?.state?.ok === true
+      || (input?.state?.status === 200 && Boolean(input?.state?.body?.totals))
+      || input?.status?.body?.ok === true,
     engineVersion: String(input?.status?.body?.version ?? ''),
     autoOn,
     autoText: autoOn
