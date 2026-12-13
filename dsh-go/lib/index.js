@@ -414,16 +414,21 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
         .slice(0, 12)
         .map((item) => {
           const split = splitName(item.model ?? item.key)
+          // [@ 2026-12-13T18:44:00+08:00 | 可加入行与池内行格式不一致 | 优化 | lib/index.js#L409]
+          // 老板：可加入的模型也按照池内模型一样，池内模型不要动。
+          // 池内行的形态是「名字拆两行 + 状态词 + 厂商 + 原因，右侧不挂标签」，
+          // 可加入行原来右侧挂着「加入」按钮，把名字和厂商挤掉 —— 去掉，
+          // 区块标题已写「点按加入」，整行点按即加入，与池内「点按移出」同一套交互。
           return {
             title: split.first,
-            // 超长名后半接在副标题最前（↳），再放可用状态与厂商；trailing 留给「加入」动作。
             subtitle: [
               split.rest ? '↳' + split.rest : '',
-              item.usable ? (en ? 'usable' : '可用') : (en ? 'not usable' : '未通过'),
+              item.usable ? (en ? 'usable' : '可用') : (en ? 'failed' : '不可用'),
               String(item.provider ?? ''),
+              // candidates 行的失败原因字段是 reason（不是池内行的 states[key].message），别拿错。
+              reasonText(item.reason || item.message, item.usable ? 'ok' : 'failed', en),
             ].filter(Boolean).join(' · '),
-            trailing: en ? 'add' : '加入',
-            tone: item.usable ? 'good' : 'muted',
+            tone: item.usable ? 'good' : 'bad',
             action: { id: 'addToPool', args: { key: item.key } },
           }
         })
@@ -707,7 +712,7 @@ export function panelView(data = {}, locale = 'zh-CN') {
     },
     {
       type: 'collapsible',
-      label: t('可加入的模型（点按加入）', 'Candidates (tap to add)'),
+      label: t('可加入的模型（点按加入）', 'Candidates (tap anywhere to add)'),
       expanded: false,
       children: [{ type: 'list', items: bind('addableRows') }],
     },
