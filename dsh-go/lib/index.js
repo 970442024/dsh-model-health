@@ -102,17 +102,17 @@ export function splitKey(key) {
   return { providerId: text.slice(0, at), modelId: text.slice(at + 1) }
 }
 
-// [@ 2026-12-13T14:06:00+08:00 | 模型名太长换两行显示 | 优化 | lib/index.js#L104]
-// 老板：名字太长要换成两行。list 项的 title 是单行省略（schema 无 maxLines/wrap），
-// 超过手机单行宽度（约 20-22 个英文字符）就被省略号吃掉。
-// 拆法：超长名在 max 附近找自然断点（/ - . _ :）切成两段，
+// [@ 2026-12-13T14:14:00+08:00 | 模型名太长换两行显示 | 修复 | lib/index.js#L104]
+// 老板：名字太长要换成两行，改完仍显示不全。实测 App 的 title 预算约 18 个字符
+// （含省略号）：15 字符的 openrouter/free 完整显示，16 字符起就被截成「xxx…」。
+// 所以拆行阈值取 16，给省略号留余量。拆法：在阈值附近找自然断点（/ - . _ :），
 // title 放前段，subtitle 以「↳」开头放后段 —— 两行拼起来就是完整名字。
-// max=20：保守值。宁可早拆一行，也别让省略号吃字（旧实测 18 字符就被截）。
-export function splitName(name, max = 20) {
+export const TITLE_CHARS = 16
+export function splitName(name, max = TITLE_CHARS) {
   const text = String(name ?? '')
   if ([...text].length <= max) return { first: text, rest: '' }
-  // 从 max 往回找断点，最多回看 8 个字符；找不到就硬切。
-  const floor = Math.max(max - 8, 2)
+  // 从 max 往回找断点，最多回看 6 个字符；找不到就硬切。
+  const floor = Math.max(max - 6, 2)
   let at = -1
   for (let i = max; i >= floor; i--) {
     const ch = text[i - 1]

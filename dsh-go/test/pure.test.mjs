@@ -6,6 +6,7 @@ import {
   stripText,
   splitKey,
   splitName,
+  TITLE_CHARS,
   TIER_RANK,
   isDefaultPool,
   poolLabel,
@@ -111,7 +112,7 @@ test('splitName 把超长模型名拆成两段，拼回等于原文', () => {
     const { first, rest } = splitName(name)
     assert.ok(rest !== '', `该拆却没拆：${name}`)
     assert.equal(first + rest, name, '拼回必须等于原文')
-    assert.ok([...first].length <= 20, `前段超长：${first}`)
+    assert.ok([...first].length <= TITLE_CHARS, `前段超长：${first}`)
   }
   // 有自然断点时优先在断点处切，不把单词拦腰砍断
   const cut = splitName('nvidia/nemotron-3.5-super-vl:free')
