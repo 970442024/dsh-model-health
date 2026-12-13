@@ -280,7 +280,8 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
         ctxText(cwMap.get(row.key), locale),
         row.latencyMs ? row.latencyMs + 'ms' : '—',
       ].filter(Boolean).join(' · ') + (row.message ? ` · ${String(row.message).slice(0, 40)}` : ''),
-      trailing: row.enabled === false ? (en ? 'off' : '关') : row.usable ? (en ? 'usable' : '可用') : (en ? 'down' : '不可用'),
+      // 状态词挪进 subtitle（tone 上色），trailing 用最短符号，title 全宽。
+      trailing: row.enabled === false ? (en ? 'off' : '关') : row.usable ? '✓' : '✗',
       tone: row.enabled === false ? 'muted' : TONE_OF_STATE[row.state] ?? 'muted',
       action: { id: 'pickModel', args: { key: row.key, enabled: row.enabled !== false } },
     })),
@@ -339,11 +340,16 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
           : 'muted'
         return {
           title: modelId || key,
-          // 失败原因（凭证/额度）压到 40 字以内，太长会把整行挤没。
-          subtitle: [providerId, String(state?.message ?? '').slice(0, 40), en ? 'tap to remove' : '点按移出']
-            .filter(Boolean)
-            .join(' · '),
-          trailing: tag,
+          // [@ 2026-12-13T13:59:00+08:00 | 模型名被截断 | 优化 | lib/index.js#L345]
+          // 老板：看不全难以调整模型。trailing 的状态标签占宽，把 title 挤没了。
+          // 状态词挪到 subtitle 开头（带 tone 色），trailing 只留最短的「移除」。
+          // subtitle: 状态 · 厂商 · 失败原因(40字)
+          subtitle: [
+            tag,
+            providerId,
+            String(state?.message ?? '').slice(0, 40),
+          ].filter(Boolean).join(' · '),
+          trailing: en ? 'remove' : '移除',
           tone,
           action: { id: 'removeFromPool', args: { key } },
         }
@@ -356,11 +362,11 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
         .slice(0, 12)
         .map((item) => ({
           title: item.model ?? item.key,
-          // 这一行的动作是「加入」，trailing 必须留给动作，不能拿去做状态标签 ——
-          // 可用状态放进副标题，颜色用 tone 区分（可用=绿，未通过=灰）。
-          subtitle: [String(item.provider ?? ''), item.usable ? (en ? 'usable' : '可用') : (en ? 'not usable' : '未通过')]
-            .filter(Boolean)
-            .join(' · '),
+          // 可用状态放 subtitle 开头（tone 上色），trailing 留给「加入」动作。
+          subtitle: [
+            item.usable ? (en ? 'usable' : '可用') : (en ? 'not usable' : '未通过'),
+            String(item.provider ?? ''),
+          ].filter(Boolean).join(' · '),
           trailing: en ? 'add' : '加入',
           tone: item.usable ? 'good' : 'muted',
           action: { id: 'addToPool', args: { key: item.key } },
