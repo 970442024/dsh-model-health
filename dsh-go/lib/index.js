@@ -1034,17 +1034,40 @@ export function apply(ctx) {
 
     // 没有 pin 时退回会话自己的请求头配置。取不到就返回 null，
     // 界面显示「无池」而不是瞎猜一个模型名。
+    // [@ 2026-12-13T14:27:00+08:00 | 执行中状态条空白 | 修复 | lib/index.js#L1037]
+    // 事故：会话执行中状态条整条消失（用户报两次）。tick 里 Promise.all 等 readSessionModel，
+    // 而 sessions.get() 在「本轮正在跑」时会一直不 resolve —— tickOnce 永远到不了 emit，
+    // 状态条从这一轮开始就再没有数据。加 800ms 超时 + 上次成功的模型缓存兜底：
+    // 取不到就沿用上一跳的值（最坏也只是模型名旧一拍），绝不让整条数据卡死。
+    const MODEL_CACHE_MS = 30_000
+    const modelCache = new Map()
     async function readSessionModel(ctxRef, sessionId) {
+      if (!sessionId) return null
+      const hit = modelCache.get(sessionId)
       const sessions = safeGet(ctxRef, 'sessions')
-      if (!sessions?.get) return null
+      if (!sessions?.get) return hit?.value ?? null
+      let timer
       try {
-        const session = await sessions.get(sessionId)
-        if (!session) return null
-        const cfg = typeof session.requestHeader === 'function' ? session.requestHeader()?.config : undefined
-        const model = cfg?.model || session.options?.model || ''
-        return model || null
+        const read = (async () => {
+          const session = await sessions.get(sessionId)
+          if (!session) return null
+          const cfg = typeof session.requestHeader === 'function' ? session.requestHeader()?.config : undefined
+          return cfg?.model || session.options?.model || null
+        })()
+        const value = await Promise.race([
+          read,
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(undefined), 800)
+            timer.unref?.()
+          }),
+        ])
+        if (value === undefined) return hit?.value ?? null
+        modelCache.set(sessionId, { value, at: Date.now() })
+        return value
       } catch {
-        return null
+        return hit?.value ?? null
+      } finally {
+        if (timer) clearTimeout(timer)
       }
     }
 
@@ -1134,9 +1157,12 @@ export function apply(ctx) {
               tickFailed = true
               ctx.logger?.warn?.(`[model-health] 状态条取数失败（已跳过，下一跳重试）：${error?.message ?? error}`)
             }
+            // 失败时把上一次的好值再推一次，保住 rev 心跳：App 那边长时间没新数据会把条目当过期。
+            if (lastGood && !stopped) emit(lastGood)
           }
         }
         let tickFailed = false
+        let lastGood = null
         const tickOnce = async () => {
           if (stopped) return
           const sessionId = sid(scope)
@@ -1168,15 +1194,20 @@ export function apply(ctx) {
           // 切换提示要写清「从谁切到谁」：只写「刚切到 X」用户不知道原来是什么，
           // 也就看不出这次自动切换是不是自己想要的。from 取 switch-status 的 from 字段。
           const from = last && String(last.from ?? '').trim() ? String(last.from) : ''
-          emit(stripText({
+          const value = stripText({
             auto: auto || (bound === 'session' && !sessionId),
             activeModel,
             bound,
             manualRecent: false,
             switchFrom: flash ? from : '',
             switchTo: flash,
-          }, locale))
+          }, locale)
+          lastGood = value
+          emit(value)
         }
+        // 首帧兜底：tick 第一跳要等几个接口回来（冷启动时 /state 可能 1 秒以上），
+        // 期间状态条会整条空白。先推一个占位值，真正数据回来再覆盖。
+        emit({ text: locale.startsWith('en') ? '⚡loading…' : '⚡读取中…', icon: 'sparkle', tone: 'muted' })
         void tick()
         const timer = setInterval(() => void tick(), STRIP_MS)
         stripTickers.set(sid(scope) || '__new__', tick)
