@@ -5,6 +5,7 @@ import {
   panelView,
   stripText,
   splitKey,
+  splitName,
   TIER_RANK,
   isDefaultPool,
   poolLabel,
@@ -94,6 +95,30 @@ test('stripText 切换闪示写成 A→B，且绝不超桥接 24 字上限', () 
   // 只有 to 时也要有内容
   const only = stripText({ auto: true, activeModel: 'x', switchTo: 'custom-sensenova/deepseek-flash' }, 'zh-CN')
   assert.match(only.text, /deepseek-flash/)
+})
+
+test('splitName 把超长模型名拆成两段，拼回等于原文', () => {
+  // 短名不拆
+  assert.deepEqual(splitName('glm-5.3-flash'), { first: 'glm-5.3-flash', rest: '' })
+  assert.deepEqual(splitName('openrouter/free'), { first: 'openrouter/free', rest: '' })
+  // 长名拆开，且两段拼回原文 —— 这是「两行显示完整名字」的底线
+  for (const name of [
+    'nvidia/nemotron-3.5-super-vl:free',
+    'sn-sensenova-6-8-flash',
+    'DeepSeek-V4-Flash-1017-batch',
+    'x'.repeat(45),
+  ]) {
+    const { first, rest } = splitName(name)
+    assert.ok(rest !== '', `该拆却没拆：${name}`)
+    assert.equal(first + rest, name, '拼回必须等于原文')
+    assert.ok([...first].length <= 20, `前段超长：${first}`)
+  }
+  // 有自然断点时优先在断点处切，不把单词拦腰砍断
+  const cut = splitName('nvidia/nemotron-3.5-super-vl:free')
+  assert.match(cut.first, /[-._:/]$/, `应在分隔符后断开：${cut.first}`)
+  // 空值与超短输入不抛错
+  assert.deepEqual(splitName(''), { first: '', rest: '' })
+  assert.deepEqual(splitName(undefined), { first: '', rest: '' })
 })
 
 // ---------------------------------------------------------------- 面板结构（适配 dsh-go 原生界面）

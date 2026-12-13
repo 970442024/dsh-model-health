@@ -102,6 +102,26 @@ export function splitKey(key) {
   return { providerId: text.slice(0, at), modelId: text.slice(at + 1) }
 }
 
+// [@ 2026-12-13T14:06:00+08:00 | 模型名太长换两行显示 | 优化 | lib/index.js#L104]
+// 老板：名字太长要换成两行。list 项的 title 是单行省略（schema 无 maxLines/wrap），
+// 超过手机单行宽度（约 20-22 个英文字符）就被省略号吃掉。
+// 拆法：超长名在 max 附近找自然断点（/ - . _ :）切成两段，
+// title 放前段，subtitle 以「↳」开头放后段 —— 两行拼起来就是完整名字。
+// max=20：保守值。宁可早拆一行，也别让省略号吃字（旧实测 18 字符就被截）。
+export function splitName(name, max = 20) {
+  const text = String(name ?? '')
+  if ([...text].length <= max) return { first: text, rest: '' }
+  // 从 max 往回找断点，最多回看 8 个字符；找不到就硬切。
+  const floor = Math.max(max - 8, 2)
+  let at = -1
+  for (let i = max; i >= floor; i--) {
+    const ch = text[i - 1]
+    if (ch === '/' || ch === '-' || ch === '.' || ch === '_' || ch === ':') { at = i; break }
+  }
+  if (at < 0) at = max
+  return { first: text.slice(0, at), rest: text.slice(at) }
+}
+
 // 档位排序权重，与引擎 lib/rank.js 的 TIERS 一致：
 // unknown < weak < light < standard < good < strong。
 // 写错档位名会让「按档位排」把轻量模型排到最强的前面（历史 bug）。
@@ -270,21 +290,24 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
     // 事故：title 取 row.name（厂商前缀 + 括号说明，如 "OpenAI: GPT-5.6 Sol Pro (batch)"），
     // 手机上一行放不下就被省略号吃掉，用户看不到到底是哪个模型。
     // 现在 title 用完整 model id（唯一、无歧义），友好名放进副标题第一段。
-    modelRows: view.slice(0, modelLimit).map((row) => ({
-      title: row.model || row.name || row.key,
-      // 副标题：厂商 · 档位 · 窗口 · 延迟；失败原因单独一行显示，跟 Web UI 一致。
+    modelRows: view.slice(0, modelLimit).map((row) => {
+      const split = splitName(row.model || row.name || row.key)
+      return {
+      title: split.first,
+      // 副标题：↳名字后半（超长时）· 厂商 · 档位 · 窗口 · 延迟；失败原因跟在后面，跟 Web UI 一致。
       subtitle: [
+        split.rest ? '↳' + split.rest : '',
         row.name && row.name !== row.model ? row.name : '',
         row.provider ?? '?',
         row.tier ?? '?',
         ctxText(cwMap.get(row.key), locale),
         row.latencyMs ? row.latencyMs + 'ms' : '—',
-      ].filter(Boolean).join(' · ') + (row.message ? ` · ${String(row.message).slice(0, 40)}` : ''),
+      ].filter(Boolean).join(' · ') + (row.message ? ` · ${String(row.message).slice(0, 24)}` : ''),
       // 状态词挪进 subtitle（tone 上色），trailing 用最短符号，title 全宽。
       trailing: row.enabled === false ? (en ? 'off' : '关') : row.usable ? '✓' : '✗',
       tone: row.enabled === false ? 'muted' : TONE_OF_STATE[row.state] ?? 'muted',
       action: { id: 'pickModel', args: { key: row.key, enabled: row.enabled !== false } },
-    })),
+    }}),
     viewHint: needle || filterKey !== 'all'
       ? (en ? `${view.length} shown · sort ${sortKey}` : `筛出 ${view.length} 个 · 排序 ${sortKey}`)
       : (en ? `${view.length} models · sort ${sortKey}` : `共 ${view.length} 个 · 排序 ${sortKey}`),
@@ -338,16 +361,17 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
           : status === 'failed' ? 'bad'
           : status === 'cooling' ? 'warn'
           : 'muted'
+        const split = splitName(modelId || key)
         return {
-          title: modelId || key,
-          // [@ 2026-12-13T13:59:00+08:00 | 模型名被截断 | 优化 | lib/index.js#L345]
-          // 老板：看不全难以调整模型。trailing 的状态标签占宽，把 title 挤没了。
-          // 状态词挪到 subtitle 开头（带 tone 色），trailing 只留最短的「移除」。
-          // subtitle: 状态 · 厂商 · 失败原因(40字)
+          title: split.first,
+          // [@ 2026-12-13T14:06:00+08:00 | 超长名换两行 | 优化 | lib/index.js#L360]
+          // 老板：模型名太长要换成两行。title 是单行省略，超长名在这里接上后半段。
+          // subtitle: ↳后半名 · 状态 · 厂商 · 失败原因(40字)
           subtitle: [
+            split.rest ? '↳' + split.rest : '',
             tag,
             providerId,
-            String(state?.message ?? '').slice(0, 40),
+            String(state?.message ?? '').slice(0, 24),
           ].filter(Boolean).join(' · '),
           trailing: en ? 'remove' : '移除',
           tone,
@@ -360,17 +384,21 @@ export function composePanel(input, { locale = 'zh-CN', memo = {} } = {}) {
       return candidates
         .filter((item) => !selected.has(item.key))
         .slice(0, 12)
-        .map((item) => ({
-          title: item.model ?? item.key,
-          // 可用状态放 subtitle 开头（tone 上色），trailing 留给「加入」动作。
-          subtitle: [
-            item.usable ? (en ? 'usable' : '可用') : (en ? 'not usable' : '未通过'),
-            String(item.provider ?? ''),
-          ].filter(Boolean).join(' · '),
-          trailing: en ? 'add' : '加入',
-          tone: item.usable ? 'good' : 'muted',
-          action: { id: 'addToPool', args: { key: item.key } },
-        }))
+        .map((item) => {
+          const split = splitName(item.model ?? item.key)
+          return {
+            title: split.first,
+            // 超长名后半接在副标题最前（↳），再放可用状态与厂商；trailing 留给「加入」动作。
+            subtitle: [
+              split.rest ? '↳' + split.rest : '',
+              item.usable ? (en ? 'usable' : '可用') : (en ? 'not usable' : '未通过'),
+              String(item.provider ?? ''),
+            ].filter(Boolean).join(' · '),
+            trailing: en ? 'add' : '加入',
+            tone: item.usable ? 'good' : 'muted',
+            action: { id: 'addToPool', args: { key: item.key } },
+          }
+        })
     })(),
 
     failover: prefs.failover !== false,
