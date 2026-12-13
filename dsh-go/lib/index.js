@@ -1377,25 +1377,49 @@ export function apply(ctx) {
         let stopped = false
         const locale = localeOf(caps)
         let fast = false
+        let firstSent = false
 
         const refresh = async () => {
           const sessionId = sid(scope)
           const memo = viewState.get(sessionId) ?? {}
-          const [status, state, prefs, pools, models, consumers, failover, bridge, bridgeStats, switchStatus, auto, scopeInfo] =
-            await Promise.all([
-              get(`${V1}/status`),
-              get(`${API}/state`),
-              get(`${API}/prefs`),
-              get(`${API}/pools`),
-              get(`${V1}/models`),
-              get(`${V1}/consumers`),
-              get(`${API}/failover`),
-              get(`${API}/bridge/config`),
-              get(`${API}/bridge/stats`),
-              get(`${API}/switch-status`, sessionId ? { sessionId } : undefined),
-              readAuto(sessionId),
-              sessionId ? get(`${API}/pet-scope`, { sessionId }) : Promise.resolve({ body: null }),
-            ])
+          // 分两批取：先发快的（本地回环 6~60ms），凑出首帧立刻推一次；
+          // 慢的（/state 冷启动 1 秒以上、/v1/models 40ms 但要处理 748 行）随后补。
+          const [status, prefs, pools, failover, auto, scopeInfo] = await Promise.all([
+            get(`${V1}/status`),
+            get(`${API}/prefs`),
+            get(`${API}/pools`),
+            get(`${API}/failover`),
+            readAuto(sessionId),
+            sessionId ? get(`${API}/pet-scope`, { sessionId }) : Promise.resolve({ body: null }),
+          ])
+          if (stopped) return
+          if (!firstSent) {
+            firstSent = true
+            // [@ 2026-12-13T14:56:00+08:00 | 面板首帧超 1 秒被判无数据 | 修复 | lib/index.js#L1431]
+            // 桥接 waitFirst 只等 1000ms，旧代码把 12 个接口一起 Promise.all，冷启动 /state 实测 1032ms
+            // ⇒ 首帧 data 为 null，面板整块空白（跟状态条同一个病根）。
+            // 现在先推一批快接口的渲染结果，engineOk 按 /status 的 HTTP 状态算。
+            try {
+              emit({
+                ...composePanel(
+                  { status, prefs, pools: pools.body ?? null, failover, auto, scope: scopeInfo, state: { status: 0, body: null } },
+                  { locale, memo },
+                ),
+                probeRatio: 0,
+                stripMode: 'idle',
+              })
+            } catch (error) {
+              ctx.logger?.warn?.(`[model-health] 面板首帧渲染失败：${error?.message ?? error}`)
+            }
+          }
+          const [state, models, consumers, bridge, bridgeStats, switchStatus] = await Promise.all([
+            get(`${API}/state`),
+            get(`${V1}/models`),
+            get(`${V1}/consumers`),
+            get(`${API}/bridge/config`),
+            get(`${API}/bridge/stats`),
+            get(`${API}/switch-status`, sessionId ? { sessionId } : undefined),
+          ])
           if (stopped) return
 
           // 当前模型：pin 优先（刚切过去的那次），其次会话配置。
