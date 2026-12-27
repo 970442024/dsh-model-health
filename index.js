@@ -19,6 +19,7 @@ import {
   SESSION_POOL,
   RESERVED_POOLS,
 } from './lib/pools.js'
+import { createHealthEngine, normalizeEngineState } from './lib/engine.js'
 import { createContract, buildManifest, PROTOCOL, normalizeRoute } from './lib/contract.js'
 import {
   touchConsumers,
@@ -297,6 +298,11 @@ export function apply(ctx, entryConfig = {}) {
   }
   state.catalogs ??= {}
   let loaded = null
+  // True once ensureLoaded() has replaced the initial empty state with the file.
+  // Before that, visibility checks stay permissive instead of hiding the catalog.
+  let stateLoaded = false
+  // Unified health engine (lib/engine.js); assigned right after persistence is set up.
+  let engine = null
   let running = null
   const progress = { active: false, total: 0, done: 0, providerId: null, startedAt: 0 }
   // 复测（probePetPool）是独立于全量探测的链路，必须用独立进度对象，避免交叉累加
@@ -325,6 +331,16 @@ export function apply(ctx, entryConfig = {}) {
     if (!force && hit && Date.now() - hit.at < CATALOG_TTL) return hit.models
     if (!allowFetch) return hit?.models ?? []
     const models = await rawListModels(providerId)
+    const previous = hit ?? state.catalogs?.[providerId]
+    // 空目录按未知处理：一次失败的拉取（返回 []）不能把上一份非空目录抹掉，
+    // 否则该厂商所有模型都会被判成 offline 并从选择器消失。
+    if (Array.isArray(models) && models.length === 0 && Array.isArray(previous?.models) && previous.models.length > 0) {
+      const kept = { ...previous, at: Date.now() }
+      catalogCache.set(providerId, kept)
+      state.catalogs ??= {}
+      state.catalogs[providerId] = kept
+      return kept.models
+    }
     const entry = { at: Date.now(), models }
     catalogCache.set(providerId, entry)
     state.catalogs ??= {}
@@ -363,6 +379,13 @@ export function apply(ctx, entryConfig = {}) {
       logger: ctx.logger,
       // 会话 → 池：外部应用工作区只是其中一个特例，其余由 pool.rules / state.bindings 决定
       poolOf: (agent) => poolForSession(agent),
+      // 派发可用性必须与 HTTP/v1/contract/面板同一事实（engine.decide）：
+      // 新鲜实测成功 + 厂商在场 + 全局闸门 + 目录 + 深度闸门 + 池内本地闸门。
+      healthy: (providerId, modelId, options) => {
+        if (!stateLoaded || !engine) return undefined
+        const poolName = typeof options?.poolName === 'string' && options.poolName ? options.poolName : SESSION_POOL
+        return engine.inspect(providerId, modelId, { poolName }).usable === true
+      },
       // 强弱档位：切换时优先同档（±1），避免旗舰挂掉后被换成免费小模型
       rankOf: (providerId, modelId) => rankOf(providerId, modelId),
       // 切换/池拦截 → 会话内提示 + 事件，供其它插件订阅
@@ -459,6 +482,12 @@ export function apply(ctx, entryConfig = {}) {
           const at = p.disabled.indexOf(modelId)
           if (at >= 0) p.disabled.splice(at, 1)
         }
+        const gate = p.gates?.[modelId]
+        if (gate && !(p.manual ?? []).includes(modelId)) {
+          gate.auto = false
+          gate.autoReason = ''
+          gate.autoAt = 0
+        }
         here += 1
       }
       if (here > 0) ctx.logger?.info?.(`model-health: 通道级失败改判 unknown ${providerId} ×${here}`)
@@ -521,6 +550,10 @@ export function apply(ctx, entryConfig = {}) {
       if (hadLegacyPet) void saveState().catch(() => {})
       // 修掉历史误判（必须在 visible/广播之前，否则这一轮仍按 error 隐藏）
       repairChannelPoisoning()
+      // 引擎状态（gates + memberStates）是所有对外口径的唯一事实来源：
+      // 在任何人读可见性之前先把旧的 disabled/manual 数组迁移成 gates。
+      normalizeEngineState(state, Date.now())
+      stateLoaded = true
       // [@ 2026-10-23T22:30:00+08:00 | ensureLoaded不广播目录变更,选择器保留旧快照 | 修复 | index.js#L172-L182]
       // 状态加载前 visible() 对所有模型返回 true（p=undefined → return true），
       // 选择器在 ensureLoaded 完成前已经缓存了这份"全可见"目录。
@@ -535,23 +568,224 @@ export function apply(ctx, entryConfig = {}) {
   // 同时进行时互相 rename 掉，后到的那个直接 ENOENT（实测表现：面板里点「绑定池」报 500）。
   let saveSeq = 0
   let saveChain = Promise.resolve()
-  async function saveState() {
-    const run = async () => {
-      await mkdir(dirname(statePath), { recursive: true })
-      const tmp = `${statePath}.${process.pid}.${(saveSeq += 1)}.tmp`
+  async function writeStateSnapshot(snapshot) {
+    await mkdir(dirname(statePath), { recursive: true })
+    const tmp = `${statePath}.${process.pid}.${(saveSeq += 1)}.tmp`
+    try {
+      await writeFile(tmp, JSON.stringify(snapshot, null, 2), { mode: 0o600 })
+      await rename(tmp, statePath)
+    } catch (error) {
       try {
-        await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 })
-        await rename(tmp, statePath)
-      } catch (error) {
-        try {
-          await unlink(tmp)
-        } catch {}
-        throw error
-      }
+        await unlink(tmp)
+      } catch {}
+      throw error
     }
-    saveChain = saveChain.then(run, run)
+  }
+  function enqueueSave(task) {
+    saveChain = saveChain.then(task, task)
     return saveChain
   }
+  function saveState() {
+    return enqueueSave(() => writeStateSnapshot(state))
+  }
+
+  // ---- unified health engine (lib/engine.js) ---------------------------------
+  // One conservative source of truth for probe evidence, manual preferences,
+  // automatic pauses and named-pool membership. The host adapter supplies the
+  // probes, the serialized persistence and truthful provider facts.
+  const PROVIDER_HOST_FIELDS = ['lastRunAt', 'error', 'configuredAt', 'configuredCount', 'discoveredAt', 'discoveredCount', 'dropped']
+
+  // Truthful provider facts: a registered adapter means the route is present; a
+  // declared-but-dormant configurable provider is known but not present. The
+  // host exposes no provider-level disable flag, so a registered route is not
+  // disabled unless an adapter explicitly reports it. Anything else is unknown
+  // and the engine fails closed (`provider-unknown`).
+  function hostProviderFacts(providerId) {
+    let registered = []
+    let declared = []
+    try {
+      registered = ctx.llm.listProviders()
+    } catch {
+      registered = []
+    }
+    try {
+      declared = typeof ctx.llm.listConfigurableProviders === 'function' ? ctx.llm.listConfigurableProviders() : []
+    } catch {
+      declared = []
+    }
+    const live = (Array.isArray(registered) ? registered : []).find((item) => item && item.id === providerId)
+    const known = Boolean(live) || (Array.isArray(declared) && declared.some((entry) => entry && entry.provider === providerId))
+    if (!known) return { known: false, present: false, disabled: false }
+    if (!live) return { known: true, present: false, disabled: false }
+    const disabled = live.disabled === true || live.enabled === false
+    return { known: true, present: true, disabled }
+  }
+
+  function mergeEngineDraft(draft) {
+    const live = state
+    const providers = {}
+    for (const [providerId, draftProvider] of Object.entries(draft.providers ?? {})) {
+      const liveProvider = live.providers?.[providerId] ?? {}
+      const merged = { ...draftProvider }
+      // Host metadata is not owned by the engine: keep the newest live copy.
+      for (const key of PROVIDER_HOST_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(liveProvider, key)) merged[key] = liveProvider[key]
+      }
+      // Deep-probe records are written by the host between engine transactions;
+      // keep live-only entries instead of dropping a concurrent write. Draft
+      // values win because engine.freshProbe writes them inside its transaction.
+      const deep = { ...(draftProvider.deep ?? {}) }
+      for (const [modelId, value] of Object.entries(liveProvider.deep ?? {})) {
+        if (!(modelId in deep)) deep[modelId] = value
+      }
+      if (Object.keys(deep).length > 0) merged.deep = deep
+      providers[providerId] = merged
+    }
+    for (const [providerId, liveProvider] of Object.entries(live.providers ?? {})) {
+      if (!providers[providerId]) providers[providerId] = liveProvider
+    }
+    return { ...live, providers, pools: draft.pools ?? live.pools }
+  }
+
+  // Host-side invariant at the persistence boundary: every gate entry must carry
+  // an explicit boolean `disabled` (true iff manual/auto) and a matching `by`.
+  // The engine's pause() spreads a gate object whose `disabled` is false over
+  // `{ disabled: true }`, which a later normalize would drop as "not paused";
+  // repairing the draft here keeps manual pauses durable without touching the
+  // engine module.
+  // 任何不可用的实测结论（error / invalid / throttled / timeout）都自动关闭该模型，
+  // 与用户口径一致：不可用就不能显示成「开启」。manual 暂停优先、永不被自动覆盖；
+  // 下一次实测 ok 时引擎会清掉自动闸门。unknown（探测本身没跑起来）不算结论，不动开关。
+  const AUTO_PAUSE_STATES = new Set(['error', 'invalid', 'throttled', 'timeout'])
+  function autoPauseFailed(draft) {
+    const now = Date.now()
+    const reasonOf = (health, state) =>
+      String(health?.message ?? '').slice(0, 80) ||
+      (state === 'invalid' ? '模型无效' : state === 'throttled' ? '暂时限流' : state === 'timeout' ? '实测超时' : '实测失败')
+    for (const provider of Object.values(draft.providers ?? {})) {
+      if (!provider || typeof provider !== 'object') continue
+      for (const [modelId, health] of Object.entries(provider.models ?? {})) {
+        const state = health?.state
+        if (!AUTO_PAUSE_STATES.has(state)) continue
+        provider.gates ??= {}
+        const raw = provider.gates[modelId]
+        const gate = raw && typeof raw === 'object' ? raw : {}
+        const manual = gate.manual === true || (gate.manual === undefined && gate.by === 'manual')
+        if (manual) continue
+        if (gate.auto !== true) {
+          gate.auto = true
+          gate.autoAt = Number(health?.checkedAt) || now
+        }
+        gate.autoReason = reasonOf(health, state)
+        provider.gates[modelId] = gate
+      }
+    }
+    for (const pool of Object.values(draft.pools ?? {})) {
+      if (!pool || typeof pool !== 'object' || pool.name === SESSION_POOL || !Array.isArray(pool.models)) continue
+      for (const key of pool.models) {
+        const parts = splitPoolKey(key)
+        if (!parts) continue
+        const health = draft.providers?.[parts.providerId]?.models?.[parts.modelId]
+        const state = health?.state
+        if (!AUTO_PAUSE_STATES.has(state)) continue
+        pool.memberStates ??= {}
+        const raw = pool.memberStates[key]
+        const entry = raw && typeof raw === 'object' ? raw : {}
+        const manual = entry.manual === true || (entry.manual === undefined && entry.by === 'manual')
+        if (manual) continue
+        if (entry.auto !== true) {
+          entry.auto = true
+          entry.autoAt = Number(health?.checkedAt) || now
+        }
+        entry.autoReason = reasonOf(health, state)
+        entry.disabled = true
+        entry.manual = false
+        entry.by = 'auto'
+        pool.memberStates[key] = entry
+      }
+    }
+  }
+
+  function repairDraftGates(draft) {
+    autoPauseFailed(draft)
+    const gateOfRaw = (raw) => {
+      const manual = raw.manual === true || (raw.manual === undefined && raw.by === 'manual')
+      const auto = raw.auto === true || (raw.auto === undefined && raw.by === 'auto')
+      const manualOn = raw.manualOn === true
+      return { manual, auto, manualOn }
+    }
+    for (const provider of Object.values(draft.providers ?? {})) {
+      if (!provider || typeof provider !== 'object') continue
+      if (provider.gates && typeof provider.gates === 'object') {
+        for (const [modelId, raw] of Object.entries(provider.gates)) {
+          if (!raw || typeof raw !== 'object') {
+            delete provider.gates[modelId]
+            continue
+          }
+          const { manual, auto, manualOn } = gateOfRaw(raw)
+          if (!manual && !auto && !manualOn) {
+            delete provider.gates[modelId]
+            continue
+          }
+          raw.manual = manual
+          raw.auto = auto
+          raw.manualOn = manualOn
+          raw.disabled = manual || auto
+          raw.by = manual ? 'manual' : auto ? 'auto' : ''
+        }
+        const disabled = []
+        const manual = []
+        for (const [modelId, raw] of Object.entries(provider.gates)) {
+          if (raw.manual || raw.auto) disabled.push(modelId)
+          if (raw.manual || raw.manualOn) manual.push(modelId)
+        }
+        provider.disabled = disabled
+        provider.manual = manual
+      }
+    }
+    for (const pool of Object.values(draft.pools ?? {})) {
+      if (!pool || typeof pool !== 'object' || !pool.memberStates || typeof pool.memberStates !== 'object') continue
+      for (const [key, raw] of Object.entries(pool.memberStates)) {
+        if (!raw || typeof raw !== 'object') {
+          delete pool.memberStates[key]
+          continue
+        }
+        const { manual, auto } = gateOfRaw(raw)
+        if (!manual && !auto) {
+          delete pool.memberStates[key]
+          continue
+        }
+        raw.disabled = true
+        raw.manual = manual
+        raw.auto = auto
+        raw.by = manual ? 'manual' : 'auto'
+      }
+    }
+  }
+
+  async function persistEngineDraft(draft) {
+    repairDraftGates(draft)
+    await enqueueSave(async () => {
+      const merged = mergeEngineDraft(draft)
+      await writeStateSnapshot(merged)
+      // Commit in place: other code holds references into the live state object
+      // (bridge config, watchers) and keeps writing host-owned keys concurrently.
+      state.providers = merged.providers
+      state.pools = merged.pools
+    })
+  }
+
+  engine = createHealthEngine({
+    getState: () => state,
+    // The draft is committed inside persistEngineDraft after the write succeeds,
+    // so the engine's post-persist setState is a no-op.
+    setState: () => {},
+    persist: persistEngineDraft,
+    probe: (providerId, modelId) => probeModel(providerId, modelId),
+    probeDeep: (providerId, modelId) => probeModelDeep(providerId, modelId),
+    rankOf: (providerId, modelId) => rankOf(providerId, modelId),
+    providerFacts: hostProviderFacts,
+  })
 
   // ---- consumer registry (who is attached) -------------------------------------------
   // 接入方登记：显式 attach()、任何一个自报身份的 HTTP 请求、以及所有侧桥调用。
@@ -612,23 +846,28 @@ export function apply(ctx, entryConfig = {}) {
     for (const [providerId, record] of Object.entries(state.providers ?? {})) {
       // 与 visible() 完全同源：可见集合任何变化都要广播，
       // 否则输入框里的模型列表会停留在旧快照。
-      const ids = Object.keys(record?.models ?? {})
-        .filter((id) => visible(providerId, id))
-        .sort()
-      parts.push(providerId + ':' + ids.join(','))
+      // manual/disabled 里的模型可能没有健康记录（刚被手动开启），必须一起算进来。
+      const ids = new Set([
+        ...Object.keys(record?.models ?? {}),
+        ...(Array.isArray(record?.manual) ? record.manual : []),
+        ...(Array.isArray(record?.disabled) ? record.disabled : []),
+      ])
+      const visibleIds = [...ids].filter((id) => visible(providerId, id)).sort()
+      parts.push(providerId + ':' + visibleIds.join(','))
     }
     return parts.sort().join('|')
   }
   // 该事件会让宿主对所有会话重算模型目录；实测高频触发会造成大量分配。
   // 这里做 15s 合并：可见集合变了也只发一次（尾部补发，不会丢变化）。
+  // 用户主动开关/改池子时传 { immediate: true }：这是明确的一次操作，必须立刻生效。
   let lastEmitAt = 0
   let emitTimer = null
-  function notifyCatalogChanged() {
+  function notifyCatalogChanged(options = {}) {
     try {
       const next = visibleFingerprint()
       if (next === lastCatalogFingerprint) return
       const now = Date.now()
-      const wait = 15000 - (now - lastEmitAt)
+      const wait = options.immediate === true ? 0 : 15000 - (now - lastEmitAt)
       if (wait > 0) {
         if (emitTimer === null) {
           emitTimer = setTimeout(() => {
@@ -689,78 +928,39 @@ export function apply(ctx, entryConfig = {}) {
   ctx.effect(() => () => clearInterval(memoryWatch), 'model-health: memory watchdog')
   function reportRealFailure(route, code, text) {
     if (code !== 'UNUSABLE' || !route?.provider || !route?.model) return
-    const key = route.provider + '\0' + route.model
-    const now = Date.now()
-    const previous = realFailures.get(key)
-    const count = previous && now - previous.at < REAL_FAIL_WINDOW_MS ? previous.count + 1 : 1
-    realFailures.set(key, { count, at: now })
-
-    // [@ 2026-10-25T22:26:00+08:00 | 取消厂商级熔断,真实失败只按模型判定 | 修复 | index.js#L292-L304]
-    // 不再做厂商级熔断：同一厂商下只要有一个模型能连通，它就必须留在选择器里。
-    // 同厂商多个模型真调失败时，各自累计到 2 次单独关闭即可，不整条拉黑。
-    if (count < 2) return
-    realFailures.delete(key)
-    const p = providerState(route.provider)
-    // [@ 2026-11-17T22:22:00+08:00 | 运行时判死立刻移出外部应用池,不等全量检测 | 项目 | index.js#L350-L380]
-    // 方案 3 的第一条触发：真实调用连续 2 次不可用，就是「这个模型现在不能用」的最硬证据。
-    // 以前只把健康记录标 invalid（导致它从候选消失），但「已选名单」要等下一轮全量探测（最迟 6 小时）
-    // 才会被剪掉，面板上就一直挂着「已选 N · 当前可用 N-1」。这里当场移出，并立刻复测池内其余模型，
-    // 免得池内唯一的模型挂了要等很久才有人管。
-    removeFromPetPool([route.provider + '/' + route.model], '运行时连续失败')
-    void probePetPool('runtime-failure').catch(() => {})
-    // 用户手动开的模型不自动改判健康记录：改判等于替他否决自己的选择。
-    // 注意它只拦「改健康记录」，不拦上面的出池——池子按老板口径只看能不能用，不看开关。
-    if ((p.manual ?? []).includes(route.model)) {
-      // 出池已经发生，这条路径不往下写健康记录，得单独落盘，否则重启就回来了
-      saveState().catch(() => {})
-      return
+    const run = async () => {
+      if (!stateLoaded) await ensureLoaded()
+      // The engine owns the two-strike runtime failure rule and the automatic
+      // gates (provider-wide + named-pool member auto pause). Manual pauses are
+      // preserved; a confirmed failure is evidence, never a membership delete.
+      const outcome = await engine.runtimeFailure(route, String(text ?? '') || '真实调用连续失败')
+      if (!outcome || outcome.recorded !== true) return
+      const key = route.provider + '/' + route.model
+      // [@ 2026-11-17T22:22:00+08:00 | 运行时判死立刻移出外部应用池,不等全量检测 | 项目 | index.js#L350-L380]
+      // 观察名单只用于解释，不再删池成员；自动暂停由引擎写入 gates/memberStates。
+      removeFromPetPool([key], '运行时连续失败')
+      void probePetPool('runtime-failure').catch(() => {})
+      invalidatePickerCache()
+      notifyCatalogChanged()
+      ctx.logger?.warn?.('model-health: ' + key + ' 真实调用连续 2 次不可用，已从选择器移除')
     }
-    const previousHealth = p.models[route.model] ?? {}
-    if (previousHealth.source === 'runtime' && previousHealth.state === 'invalid') return
-    p.models[route.model] = {
-      ...previousHealth,
-      state: 'invalid',
-      message: String(text ?? '').slice(0, 200) || '真实调用连续失败',
-      checkedAt: now,
-      source: 'runtime',
-    }
-    saveState().catch(() => {})
-    notifyCatalogChanged()
-    ctx.logger?.warn?.('model-health: ' + route.provider + '/' + route.model + ' 真实调用连续 2 次不可用，已从选择器移除')
+    void run().catch((error) => {
+      ctx.logger?.warn?.('model-health: reportRealFailure failed ' + String(error?.message ?? error))
+    })
   }
 
-  // 目录过滤：只有 enabled 的模型进入输入框选择器。
+  // 目录过滤：只有「新鲜严格实测成功且其余派发前提都满足」的模型进入选择器。
   // 这个函数是「选择器里有什么」的唯一判据，设置页的「已启用 N」也复用它，
-  // 两处共用一个谓词才能保证计数与输入框选项数一致。
+  // 两处共用同一份引擎判决才能保证计数与输入框选项数一致。
   function visible(providerId, modelId) {
     if (!settings.filterCatalog) return true
-    const p = state.providers[providerId]
-    if (!p) return true
-    // 只按模型判定：厂商下任一模型可用就必须保留，不因同厂商其它模型失败而整条关闭。
-    if ((p.disabled ?? []).includes(modelId)) return false
-    const health = p.models?.[modelId]
-    // 用户手动打开过的模型优先尊重用户意图 —— 但**确证连不上**（error / invalid）除外。
-    // [@ 2026-10-24T00:22:00+08:00 | manual不放行确证失败模型,选择器残留 | 修复 | index.js#L240-L256]
-    // 手动开关的用途是救回「限流 / 超时 / 还没测过」这类不确定状态，不是把已知坏模型
-    // 永久钉在选择器里（用户报的第二个问题：选择器里仍有连不上的模型）。
-    // 限流(throttled)与超时(timeout)是瞬时的，仍按用户意图放行。
-    const broken = health?.state === 'error' || health?.state === 'invalid'
-    if ((p.manual ?? []).includes(modelId) && !broken) return inLiveCatalog(providerId, modelId)
-    // 从未检测过：厂商一次都没探测过时先放行（否则首次装好插件、选择器会空）；
-    // 探测过的厂商里还有「没有健康记录」的模型 = 新加的模型 —— 先隐藏，等下一轮探测证明可用再出现。
-    // 用户要求：只有**能连通的**才进选择器，默认模型也不例外。
-    if (!health) return !p.lastRunAt
-    // unknown = 探测本身没跑起来（插件上下文失效等），不是「模型坏了」。
-    // 隐瞒它等于让一次事故把整个目录从选择器里抹掉。
-    if (health.state === 'unknown') return true
-    // 只有确证可用（ok）才进入选择器；限流(429)/超时/4xx/5xx 一律不进入。
-    // 用户需要时可在面板里手动打开（manual 会覆盖自动开关）。
-    // [@ 2026-11-17T23:38:00+08:00 | 「可用」= 探测通过 && 厂商目录里还在 | 修复 | index.js#L408-L412]
-    // 老板口径：「只有检测通过能用的，才算可用」。探测通过只证明「还能应答」，
-    // 若厂商目录里已经没有这个 id，选择器和 failover 都不会选中它 —— 那种模型不该算可用，
-    // 否则面板说可用、实际调不到（池里那 32 个灰行就是这么来的）。
-    if (!inLiveCatalog(providerId, modelId)) return false
-    return health.state === 'ok'
+    // 状态文件还没加载完：先不拦截（与旧实现 p 不存在时放行一致），避免启动瞬间选择器被清空。
+    if (!stateLoaded || !engine) return true
+    try {
+      return engine.inspect(providerId, modelId, { poolName: SESSION_POOL }).usable === true
+    } catch {
+      return false
+    }
   }
 
   // [@ 2026-11-17T21:50:00+08:00 | 外部应用池与健康检测同源同数 | 项目 | index.js#L401-L475]
@@ -861,6 +1061,7 @@ export function apply(ctx, entryConfig = {}) {
   // `selected` 现在是「默认池里开着的模型」= 全部可用模型（除非用户逐个关掉）。
   function petSnapshot() {
     const rows = petCandidates()
+    const authority = engine.rows(SESSION_POOL)
     const selected = rows.filter((item) => modelEnabled(item.provider, item.model)).map((item) => item.key)
     const states = {}
     for (const key of selected) {
@@ -879,6 +1080,9 @@ export function apply(ctx, entryConfig = {}) {
       available: petPool().map((item) => item.key),
       states,
       watching: petWatchList().map((item) => item.key),
+      // Authoritative default-pool rows/counts (same source as /pools and the UI).
+      rows: authority.rows,
+      counts: authority.counts,
       // 保留字段：旧客户端只看这几个，形状不变就不会断
       pool: null,
     }
@@ -945,23 +1149,43 @@ export function apply(ctx, entryConfig = {}) {
     // The default pool has no membership list of its own: its size is the number
     // of models that are currently switched on. Reporting 0 there made the tab
     // look broken ("全部可用模型 0").
-    const enabled = defaultPoolCandidates().filter((item) => item.enabled !== false).length
     return Object.values(pools()).map((pool) => {
-      const view = poolView(pool, { healthOf: (p, m) => state.providers?.[p]?.models?.[m], rankOf })
+      const view = poolViewOf(pool.name)
+      const counts = engine.rows(pool.name).counts
       view.default = pool.name === SESSION_POOL
       view.reserved = RESERVED_POOLS.includes(pool.name)
-      if (view.default) view.count = enabled
+      Object.assign(view, {
+        memberCount: counts.memberCount,
+        enabledCount: counts.enabledCount,
+        availableCount: counts.availableCount,
+        disabledCount: counts.disabledCount,
+        autoDisabledCount: counts.autoDisabledCount,
+        manualDisabledCount: counts.manualDisabledCount,
+      })
+      if (view.default) view.count = counts.enabledCount
       return view
     })
   }
 
+  function poolViewOf(name) {
+    return poolView(poolOf(name), {
+      healthOf: (providerId, modelId) => state.providers?.[providerId]?.models?.[modelId],
+      rankOf,
+      usableOf: (providerId, modelId) => engine.inspect(providerId, modelId, { poolName: name }).usable === true,
+    })
+  }
+
+  // Authoritative snapshot for every pool surface (HTTP /pools, /v1/pools,
+  // contract setPool, panel). Rows are the retained roster (pauses included),
+  // candidates are every known model for the explicit add list, counts are
+  // derived from the same engine decision that dispatch uses.
   function poolSnapshot(name) {
     const pool = poolOf(name)
     const isDefault = pool.name === SESSION_POOL
-    const candidates = isDefault ? defaultPoolCandidates() : poolCandidates()
-    const selected = isDefault
-      ? candidates.filter((item) => item.enabled !== false).map((item) => item.key)
-      : pool.models.slice()
+    const authority = engine.rows(pool.name)
+    const rows = authority.rows
+    const candidates = authority.candidates
+    const selected = isDefault ? rows.filter((row) => row.enabled === true).map((row) => row.key) : pool.models.slice()
     const states = {}
     for (const key of selected) {
       const parts = splitPoolKey(key)
@@ -973,7 +1197,9 @@ export function apply(ctx, entryConfig = {}) {
         checkedAt: health?.checkedAt ?? 0,
       }
     }
-    const usable = new Set(candidates.filter((item) => item.usable).map((item) => item.key))
+    const available = rows
+      .filter((row) => row.usable === true && row.enabled === true && row.inPool !== false)
+      .map((row) => row.key)
     return {
       name: pool.name,
       label: pool.label,
@@ -981,7 +1207,11 @@ export function apply(ctx, entryConfig = {}) {
       selected,
       states,
       candidates,
-      available: selected.filter((key) => usable.has(key)),
+      rows,
+      counts: authority.counts,
+      authoritative: true,
+      updatedAt: authority.updatedAt,
+      available,
       autoMode: pool.autoMode === true,
       enforce: pool.enforce === true,
       restrictWhenEmpty: pool.restrictWhenEmpty === true,
@@ -991,6 +1221,121 @@ export function apply(ctx, entryConfig = {}) {
       pools: Object.keys(pools()),
       defaultPool: settings.pool?.defaultPool ?? SESSION_POOL,
       bindings: state.bindings ?? {},
+    }
+  }
+
+  // ---- shared pool mutations (HTTP /pools, /v1/pools, contract setPool) -------
+  const POOL_ACTIONS = new Set(['add', 'remove', 'pause', 'resume', 'retry'])
+  const DEFAULT_POOL_WRITE_ERROR = 'the default pool has no membership list; switch a model off with /toggle instead'
+
+  function summarizeProbeOutcome(probed) {
+    const results = Array.isArray(probed?.results) ? probed.results : []
+    const verified = results.filter((result) => result.verified === true).map((result) => result.key)
+    const failed = results
+      .filter((result) => result.ok === false && result.pending !== true && (result.state === 'error' || result.state === 'invalid'))
+      .map((result) => result.key)
+    const pending = results
+      .filter((result) => !verified.includes(result.key) && !failed.includes(result.key))
+      .map((result) => result.key)
+    return { verified, failed, pending, retried: results.map((result) => result.key), invalid: probed?.invalid ?? [] }
+  }
+
+  async function runPoolAction(name, action, keys, options = {}) {
+    const why = typeof options.why === 'string' && options.why ? options.why : 'user'
+    const list = Array.isArray(keys) ? keys : []
+    if (name === SESSION_POOL && (action === 'add' || action === 'remove')) {
+      return { ok: false, error: options.defaultPoolError ?? DEFAULT_POOL_WRITE_ERROR }
+    }
+    let outcome
+    if (action === 'add') outcome = await engine.add(name, list, { why })
+    else if (action === 'remove') outcome = await engine.remove(name, list, { why })
+    else if (action === 'pause') outcome = await engine.pause(name, list)
+    else if (action === 'resume') outcome = await engine.resume(name, list)
+    else if (action === 'retry') outcome = await engine.retry(name, list)
+    else return { ok: false, error: 'unknown pool action' }
+    if (outcome.ok === false) return outcome
+    if (outcome.persistError) return { ok: false, error: 'state save failed: ' + outcome.persistError }
+    // Membership takes effect immediately; the fresh probe runs in the
+    // background (1 token per model) so repeated/batch adds never block the UI.
+    // A confirmed failure auto-pauses the member in place (never removes it);
+    // it only becomes available after a successful probe is observed.
+    let summary = null
+    if (action === 'add') {
+      const added = Array.isArray(outcome.added) ? outcome.added : []
+      if (added.length > 0) {
+        void engine
+          .probeMany(added)
+          .then(() => {
+            notifyCatalogChanged()
+          })
+          .catch(() => {})
+        summary = { verified: [], failed: [], pending: added, retried: added, invalid: outcome.invalid ?? [] }
+      }
+    }
+    return { ok: true, action, poolName: name, ...outcome, ...(summary ?? {}) }
+  }
+
+  async function applyLegacyPoolUpdate(name, body) {
+    const changed = []
+    const fail = (outcome) => {
+      if (outcome?.persistError) return { ok: false, error: 'state save failed: ' + outcome.persistError }
+      if (outcome?.ok === false) return { ok: false, error: outcome.error ?? 'pool update failed' }
+      return null
+    }
+    if (Array.isArray(body.models)) {
+      const next = []
+      for (const key of body.models) {
+        if (typeof key !== 'string') continue
+        const parts = splitPoolKey(key)
+        if (!parts) continue
+        const health = state.providers?.[parts.providerId]?.models?.[parts.modelId]
+        // 只接受「本机配置里真实存在」的模型，避免写进一堆错别字
+        if (!health && !inLiveCatalog(parts.providerId, parts.modelId)) continue
+        if (!next.includes(key)) next.push(key)
+      }
+      const outcome = await engine.setModelsLegacy(name, next)
+      const bad = fail(outcome)
+      if (bad) return bad
+      changed.push('models')
+    }
+    if (Array.isArray(body.add) && body.add.length > 0) {
+      const outcome = await engine.add(name, body.add, { why: body.why ?? 'user' })
+      const bad = fail(outcome)
+      if (bad) return bad
+      changed.push('add')
+    }
+    if (Array.isArray(body.remove) && body.remove.length > 0) {
+      const outcome = await engine.remove(name, body.remove, { why: body.why ?? 'user' })
+      const bad = fail(outcome)
+      if (bad) return bad
+      changed.push('remove')
+    }
+    const flags = {}
+    for (const key of ['autoMode', 'enforce', 'restrictWhenEmpty']) {
+      if (typeof body[key] === 'boolean') flags[key] = body[key]
+    }
+    if (typeof body.tierLock === 'string') flags.tierLock = body.tierLock
+    if (typeof body.label === 'string') flags.label = body.label
+    if (typeof body.workspace === 'string') flags.workspace = body.workspace
+    const flagOutcome = await engine.setPoolFlags(name, flags)
+    const bad = fail(flagOutcome)
+    if (bad) return bad
+    for (const key of flagOutcome.changedFields ?? []) changed.push(key)
+    if (flagOutcome.changed) changed.push('flags')
+    return { ok: true, changed }
+  }
+
+  // The engine only flips gates on recorded models. Disabling a model that has
+  // never been probed still has to stick, so seed an honest "unprobed" record
+  // (state unknown, checkedAt 0) before the engine transaction.
+  function seedModelRecords(keys) {
+    for (const raw of Array.isArray(keys) ? keys : []) {
+      const parts = splitPoolKey(raw)
+      if (!parts) continue
+      const p = providerState(parts.providerId)
+      if (!p.models[parts.modelId]) {
+        p.models[parts.modelId] = { state: 'unknown', checkedAt: 0, source: 'probe' }
+      }
     }
   }
 
@@ -1041,7 +1386,10 @@ export function apply(ctx, entryConfig = {}) {
   async function deletePoolByName(name) {
     if (RESERVED_POOLS.includes(name)) return { ok: false, error: 'reserved pool cannot be deleted' }
     const existed = Boolean(pools()[name])
-    delete pools()[name]
+    if (!existed) return { ok: true, deleted: name, existed: false, pools: Object.keys(pools()) }
+    const outcome = await engine.deletePool(name)
+    if (outcome.ok === false) return { ok: false, error: outcome.error ?? 'pool not found' }
+    if (outcome.persistError) return { ok: false, error: 'state save failed: ' + outcome.persistError }
     for (const [sessionId, target] of Object.entries(state.bindings ?? {})) {
       if (target === name) delete state.bindings[sessionId]
     }
@@ -1337,6 +1685,7 @@ export function apply(ctx, entryConfig = {}) {
     const revived = []
     let changed = false
     try {
+      const observations = []
       for (const key of targets) {
         const cut = key.indexOf('/')
         if (cut <= 0) continue
@@ -1349,7 +1698,7 @@ export function apply(ctx, entryConfig = {}) {
           const health = await probeModel(providerId, modelId)
           const status = petStatusOf(health)
           if (previous?.state !== health.state) changed = true
-          recordHealth(providerId, modelId, health)
+          observations.push({ key, health })
           if (pickedSet.has(key)) {
             if (status === 'failed') failed.push(key)
           } else if (status === 'ok') {
@@ -1362,6 +1711,9 @@ export function apply(ctx, entryConfig = {}) {
         }
         poolProgress.done += 1
       }
+      // One engine transaction for the whole round: observations advance the
+      // automatic gates (provider + named-pool member auto pause) atomically.
+      if (observations.length > 0) await engine.observeBatch(observations)
       const removed = failed.length > 0 ? removeFromPetPool(failed, '复测判失效') : 0
       const back = restoreFromWatch(revived)
       // 只有状态真的变了才广播，避免每 5 分钟一次无意义的 adapters-updated 抖动；
@@ -2008,7 +2360,7 @@ export function apply(ctx, entryConfig = {}) {
     for (const item of plan) {
       const provider = item.provider
       const models = item.models
-      const p = providerState(provider.id)
+      let p = providerState(provider.id)
 
       const tuning = providerTuning(provider.id)
       const configuredLanes = Number(tuning.concurrency)
@@ -2024,8 +2376,9 @@ export function apply(ctx, entryConfig = {}) {
       const throttleBackoffMs = Number.isFinite(Number(tuning.throttleBackoffMs)) && Number(tuning.throttleBackoffMs) > 0
         ? Number(tuning.throttleBackoffMs)
         : 12000
+      const observations = []
       const applyHealth = (modelId, health) => {
-        recordHealth(provider.id, modelId, health)
+        observations.push({ providerId: provider.id, modelId, health })
         report.probe += 1
         // 统计 unknown，用于判断「这一轮到底测通了没有」（见 runProbe 末尾的告警）
         if (health.state === 'unknown') {
@@ -2048,6 +2401,13 @@ export function apply(ctx, entryConfig = {}) {
         applyHealth(model.id, health)
         return [model.id, health]
       })
+
+      // One engine transaction per provider: observations advance the gates
+      // (manual pauses are preserved, confirmed failures auto-pause in place).
+      if (observations.length > 0) await engine.observeBatch(observations)
+      // The engine commit replaces the provider record object; re-read it before
+      // writing host metadata (deep probe results, lastRunAt).
+      p = providerState(provider.id)
 
 
 
@@ -2219,7 +2579,8 @@ export function apply(ctx, entryConfig = {}) {
           const entry = catalogById.get(id)
           const configuredModel = configById.get(id)
           const health = p.models?.[id]
-          const enabled = visible(provider.id, id)
+          const decision = engine.inspect(provider.id, id, { poolName: SESSION_POOL })
+          const enabled = decision.usable === true
           return {
             id,
             name: entry?.name ?? configuredModel?.name ?? id,
@@ -2234,6 +2595,9 @@ export function apply(ctx, entryConfig = {}) {
             message: health?.message,
             checkedAt: health?.checkedAt ?? 0,
             enabled,
+            usable: enabled,
+            reason: decision.reason,
+            disabledMessage: decision.disabledMessage,
             manual: (p.manual ?? []).includes(id),
             visible: enabled,
           }
@@ -2248,8 +2612,8 @@ export function apply(ctx, entryConfig = {}) {
           if (!model.configured) continue
           acc.total += 1
           if (model.enabled) acc.enabled += 1
-          // 「可用」= 探测通过 **且** 厂商目录里还在（与 visible、外部应用候选同一口径）
-          if (model.state === 'ok' && model.enabled) acc.ok += 1
+          // 「可用」= 引擎判决可用（新鲜实测成功 + 其余派发前提都满足，与选择器/池/桥同一口径）
+          if (model.usable === true) acc.ok += 1
         }
         return acc
       },
@@ -2419,40 +2783,44 @@ export function apply(ctx, entryConfig = {}) {
           await ensureLoaded()
           // 批量：默认池（全部可用模型）里一次勾掉/恢复多个模型，
           // 每行单独发一次请求会让面板在几百个模型上来回抖。
-          if (Array.isArray(body.keys)) {
+          const batch = Array.isArray(body.keys)
+          let keys
+          if (batch) {
             if (typeof body.enabled !== 'boolean') return json(res, 400, { error: 'enabled is required' })
-            const applied = []
-            for (const raw of body.keys) {
-              const parts = splitPoolKey(String(raw))
-              if (!parts) continue
-              const p = providerState(parts.providerId)
-              const at = p.disabled.indexOf(parts.modelId)
-              if (body.enabled && at >= 0) p.disabled.splice(at, 1)
-              if (!body.enabled && at < 0) p.disabled.push(parts.modelId)
-              if (!p.manual.includes(parts.modelId)) p.manual.push(parts.modelId)
-              applied.push(String(raw))
+            keys = body.keys.map((raw) => String(raw)).filter((raw) => splitPoolKey(raw))
+          } else {
+            if (typeof body.providerId !== 'string' || typeof body.modelId !== 'string' || typeof body.enabled !== 'boolean') {
+              return json(res, 400, { error: 'providerId, modelId and enabled are required' })
             }
-            await saveState()
-            invalidatePickerCache()
-            notifyCatalogChanged()
-            // 刚打开的模型立刻验一次：别让用户等下一轮全量检测才发现它其实连不上。
-            if (body.enabled) void probePetPool('pool-change', applied).catch(() => {})
-            return json(res, 200, { ok: true, applied: applied.length, enabled: body.enabled })
+            keys = [body.providerId + '/' + body.modelId]
           }
-          if (typeof body.providerId !== 'string' || typeof body.modelId !== 'string' || typeof body.enabled !== 'boolean') {
-            return json(res, 400, { error: 'providerId, modelId and enabled are required' })
+          const enabled = body.enabled
+          // 关掉一个从未探测过的模型也必须生效：引擎只在有健康记录的模型上落闸，
+          // 先补一条诚实的「未探测」记录（state unknown / checkedAt 0）。
+          if (!enabled) seedModelRecords(keys)
+          const outcome = await engine.setGlobal(keys, enabled)
+          if (outcome.ok === false) return json(res, 400, { error: outcome.error ?? 'toggle failed' })
+          if (outcome.persistError) return json(res, 500, { error: 'state save failed: ' + outcome.persistError })
+          // 用户主动开关：可见集合变了就必须立刻反映到输入框选择器（探测路径仍走 15s 合并）。
+          notifyCatalogChanged({ immediate: true })
+          const verified = outcome.verified ?? []
+          const failed = outcome.failed ?? []
+          const pending = outcome.pending ?? []
+          const retried = outcome.retried ?? []
+          if (batch) {
+            return json(res, 200, {
+              ok: true,
+              applied: Array.isArray(outcome.applied) ? outcome.applied.length : 0,
+              enabled,
+              verified,
+              failed,
+              pending,
+              retried,
+              invalid: outcome.invalid ?? [],
+              ...poolSnapshot(SESSION_POOL),
+            })
           }
-          const p = providerState(body.providerId)
-          const at = p.disabled.indexOf(body.modelId)
-          if (body.enabled && at >= 0) p.disabled.splice(at, 1)
-          if (!body.enabled && at < 0) p.disabled.push(body.modelId)
-          // 用户手动操作后，自动开关不再覆盖它
-          if (!p.manual.includes(body.modelId)) p.manual.push(body.modelId)
-          await saveState()
-          invalidatePickerCache()
-          notifyCatalogChanged()
-          if (body.enabled) void probePetPool('pool-change', [body.providerId + '/' + body.modelId]).catch(() => {})
-          json(res, 200, await publicState())
+          return json(res, 200, { ...(await publicState()), verified, failed, pending, retried })
         }),
       })
 
@@ -2506,18 +2874,21 @@ export function apply(ctx, entryConfig = {}) {
               name = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('name') ?? ''
             } catch {}
             if (!name) {
-              let enabledCount = -1
               const list = Object.values(pools()).map((pool) => {
                 const isDefault = pool.name === SESSION_POOL
-                if (isDefault && enabledCount < 0) {
-                  enabledCount = defaultPoolCandidates().filter((item) => item.enabled !== false).length
-                }
+                const counts = engine.rows(pool.name).counts
                 return {
                   name: pool.name,
                   label: pool.label,
                   // 默认池没有成员名单，它的「个头」就是当前打开的模型数；
                   // 报 0 会让标签页看起来像坏了。
-                  count: isDefault ? enabledCount : pool.models.length,
+                  count: isDefault ? counts.enabledCount : pool.models.length,
+                  memberCount: counts.memberCount,
+                  enabledCount: counts.enabledCount,
+                  availableCount: counts.availableCount,
+                  disabledCount: counts.disabledCount,
+                  autoDisabledCount: counts.autoDisabledCount,
+                  manualDisabledCount: counts.manualDisabledCount,
                   default: isDefault,
                   autoMode: pool.autoMode === true,
                   enforce: pool.enforce === true,
@@ -2548,61 +2919,35 @@ export function apply(ctx, entryConfig = {}) {
             if (!outcome.ok) return json(res, 400, outcome)
             return json(res, 200, outcome)
           }
-
-          const pool = ensurePool(name)
+          const action = typeof body.action === 'string' ? body.action : ''
+          const membershipWrite = Array.isArray(body.models) || Array.isArray(body.add) || Array.isArray(body.remove)
           // 默认池 = 全部可用模型，没有成员名单可写；要排除模型就把它关掉（/toggle）。
-          if (pool.name === SESSION_POOL && (Array.isArray(body.models) || Array.isArray(body.add) || Array.isArray(body.remove))) {
+          if (name === SESSION_POOL && (membershipWrite || action === 'add' || action === 'remove')) {
             return json(res, 400, {
               error: 'the default pool has no membership list; switch a model off with /toggle instead',
             })
           }
-          const changed = []
-          if (Array.isArray(body.models)) {
-            const next = []
-            for (const key of body.models) {
-              if (typeof key !== 'string') continue
-              const parts = splitPoolKey(key)
-              if (!parts) continue
-              const health = state.providers?.[parts.providerId]?.models?.[parts.modelId]
-              // 只接受「本机配置里真实存在」的模型，避免写进一堆错别字
-              if (!health && !inLiveCatalog(parts.providerId, parts.modelId)) continue
-              if (!next.includes(key)) next.push(key)
-            }
-            pool.models = next
-            changed.push('models')
+          if (action) {
+            if (!POOL_ACTIONS.has(action)) return json(res, 400, { error: 'unknown pool action' })
+            const keys = Array.isArray(body.keys) ? body.keys : []
+            const outcome = await runPoolAction(name, action, keys, { why: body.why })
+            if (outcome.ok === false) return json(res, 400, outcome)
+            // 用户主动改池子：选择器/面板必须立刻看到新事实。
+            notifyCatalogChanged({ immediate: true })
+            ctx.emit?.('model-health/pool', { name, action, changed: [action] })
+            return json(res, 200, { ok: true, ...outcome, ...poolSnapshot(name) })
           }
-          if (Array.isArray(body.add) && body.add.length > 0) {
-            restoreToPool(pool, body.add)
-            changed.push('add')
-          }
-          if (Array.isArray(body.remove) && body.remove.length > 0) {
-            removeFromPool(pool, body.remove, body.why ?? 'user')
-            changed.push('remove')
-          }
-          for (const key of ['autoMode', 'enforce', 'restrictWhenEmpty']) {
-            if (typeof body[key] === 'boolean') {
-              pool[key] = body[key]
-              changed.push(key)
+          const updated = await applyLegacyPoolUpdate(name, body)
+          if (updated.ok === false) return json(res, 400, updated)
+          if (updated.changed.length > 0) {
+            notifyCatalogChanged({ immediate: true })
+            ctx.emit?.('model-health/pool', { name, changed: updated.changed })
+            // 新进池的模型立刻验一次，避免刚勾上就是个坏的（默认池不走这里）
+            if (name !== SESSION_POOL && (updated.changed.includes('add') || updated.changed.includes('models'))) {
+              void probePetPool('pool-change', poolOf(name).models).catch(() => {})
             }
           }
-          if (typeof body.tierLock === 'string') {
-            pool.tierLock = body.tierLock
-            changed.push('tierLock')
-          }
-          if (typeof body.label === 'string') {
-            pool.label = body.label.slice(0, 40)
-            changed.push('label')
-          }
-          if (typeof body.workspace === 'string') {
-            pool.workspace = body.workspace.slice(0, 400)
-            changed.push('workspace')
-          }
-          pool.updatedAt = Date.now()
-          await saveState()
-          ctx.emit?.('model-health/pool', { name, changed })
-          // 新进池的模型立刻验一次，避免刚勾上就是个坏的（默认池不走这里）
-          if (pool.name !== SESSION_POOL) void probePetPool('pool-change', pool.models).catch(() => {})
-          return json(res, 200, poolSnapshot(name))
+          return json(res, 200, { ok: true, ...poolSnapshot(name) })
         }),
       })
 
@@ -3158,7 +3503,7 @@ export function apply(ctx, entryConfig = {}) {
       // 用途：honcho 这类独立进程只有一个 OpenAI 兼容入口，原本只接了 18901 的免费模型
       // （22 个、实测 11 个能干活）。免费网关一限流，整条记忆链就断。这里补一个
       // 走宿主 ctx.llm 的入口，直接用本插件已经探好的健康候选（petCandidates，64 个），
-      // 用户勾的外部应用池优先、其余按实测耗时轮转，第一个成功的就返回。
+      // 用户勾的外部应用池优先、其余按健康排序；沿用上次跑通的模型，报错再自动换，第一个成功的就返回。
       // 消息形态与 plugin:dsh-model-health 探测请求一致：role 是 API 协议要求的 user，
       // source.kind 明确标成系统/插件发起，绝不冒充真人用户。
       // 桥候选：默认是「池内已选（可用）+ 全部可用候选」的并集；
@@ -3181,12 +3526,29 @@ export function apply(ctx, entryConfig = {}) {
           }
           return out
         }
-        const byKey = new Map(petCandidates().map((item) => [item.key, item]))
-        return poolOf(name)
-          .models.map((key) => byKey.get(key))
-          .filter((item) => item && item.usable !== false)
+        // Named pool: only members the engine says are dispatchable from this
+        // pool (local pauses + global gates + fresh evidence all applied).
+        return engine
+          .rows(name)
+          .rows.filter((row) => row.usable === true && row.enabled === true && row.inPool !== false)
+          .map((row) => ({
+            key: row.key,
+            provider: row.provider,
+            model: row.model,
+            latencyMs: row.latencyMs ?? 0,
+            checkedAt: row.checkedAt,
+            usable: true,
+            tier: row.tier,
+            rank: row.rank,
+            score: row.score,
+            reason: '',
+          }))
       }
-      let bridgeCursor = 0
+      // 侧桥当前在位的健康模型：沿用上次跑通的模型，只有报错/失效才自动切换。
+      // 不再按请求轮转起点（一次对话里每隔几轮就换上游会吃不到 KV 缓存，工具调用也忽好忽坏）。
+      let bridgeActive = ''
+      const bridgeFailedUntil = new Map()
+      const BRIDGE_FAIL_COOLDOWN_MS = 60000
       const BRIDGE_MAX_TRIES = 6
       const BRIDGE_TIMEOUT_MS = 45000
       // 单次要 45s，乘 6 个候选就是 270s，贴着调用方（路由 300s）的脖子。
@@ -3234,13 +3596,34 @@ export function apply(ctx, entryConfig = {}) {
         }
       }
 
+      const markBridgeFailed = (key) => {
+        if (!key) return
+        bridgeFailedUntil.set(key, Date.now() + BRIDGE_FAIL_COOLDOWN_MS)
+        if (bridgeActive === key) bridgeActive = ''
+      }
+      const markBridgeOk = (key) => {
+        if (!key) return
+        bridgeActive = key
+        bridgeFailedUntil.delete(key)
+      }
+
       const bridgeRoutes = (preferred) => {
         const ordered = bridgeCandidates()
-        if (preferred) ordered.sort((a, b) => (a.key === preferred ? -1 : b.key === preferred ? 1 : 0))
-        // 轮转起点：别让每个请求都从同一个模型开始打，把负载摊到全池
-        const start = ordered.length ? bridgeCursor % ordered.length : 0
-        bridgeCursor += 1
-        return [...ordered.slice(start), ...ordered.slice(0, start)].slice(0, BRIDGE_MAX_TRIES)
+        if (!ordered.length) return []
+        const now = Date.now()
+        const cooling = (key) => (bridgeFailedUntil.get(key) ?? 0) > now
+        const requested = preferred && ordered.some((r) => r.key === preferred) ? preferred : ''
+        const sticky =
+          bridgeActive && ordered.some((r) => r.key === bridgeActive) && !cooling(bridgeActive) ? bridgeActive : ''
+        const headKey = requested || sticky
+        const head = headKey ? ordered.find((r) => r.key === headKey) : null
+        const rest = ordered.filter((r) => r.key !== headKey)
+        // 明确指定的模型优先，其次沿用上次跑通的在岗模型；其余按健康排序补位。
+        // 刚报过错的排到后面（至少还有别的候选时），避免每个请求都先撞同一个错。
+        const fresh = rest.filter((r) => !cooling(r.key))
+        const stale = rest.filter((r) => cooling(r.key))
+        const routes = [...(head ? [head] : []), ...fresh, ...stale]
+        return routes.slice(0, BRIDGE_MAX_TRIES)
       }
 
       const bridgeMessages = (body) => {
@@ -3427,6 +3810,7 @@ export function apply(ctx, entryConfig = {}) {
             if (!out.ok) {
               errors.push(route.key + ': ' + out.why)
               noteBridge('fail', route, { why: out.why })
+              markBridgeFailed(route.key)
               continue
             }
             if (wantsTools && out.toolCalls.length === 0) {
@@ -3436,9 +3820,11 @@ export function apply(ctx, entryConfig = {}) {
               if (!degraded && (!wantsJson || isJsonObject(out.content))) degraded = { route, out }
               errors.push(route.key + ': no tool_calls')
               noteBridge('fail', route, { why: 'no tool_calls' })
+              markBridgeFailed(route.key)
               continue
             }
             chosen = { route, out }
+            markBridgeOk(route.key)
             break
           }
           const isDegraded = !chosen && !!degraded
@@ -3555,7 +3941,7 @@ export function apply(ctx, entryConfig = {}) {
           if (!routes.length) {
             return json(res, 200, { ok: false, error: '候选为空：模型健康暂无可用模型' })
           }
-          // 和线上一样轮转前 3 个：只试第一个的话，碰上单个模型空响应就会
+          // 和线上一样按候选顺序试前 3 个：只试第一个的话，碰上单个模型空响应就会
           // 显示「没通」，但真实请求其实会换下一个跑通——那是假警报。
           const probe = { messages: [{ role: 'user', content: '只回复两个字符：ok' }], max_tokens: 24 }
           const msgs = bridgeMessages(probe)
@@ -3785,13 +4171,16 @@ export function apply(ctx, entryConfig = {}) {
     const poolName = query.get('pool') ?? ''
     const healthyOnly = query.get('healthy') === '1' || query.get('healthy') === 'true'
     const keys = poolRestriction(poolName)
+    // Only a restricting named pool applies local gates; an empty non-restricting
+    // pool (or no pool) is evaluated as the default session pool.
+    const effectivePool = poolName && keys !== null ? poolName : SESSION_POOL
     const rows = await liveRanking()
     const out = []
     for (const row of rows) {
       const parts = splitPoolKey(row.key)
       if (!parts) continue
       const health = state.providers?.[parts.providerId]?.models?.[parts.modelId]
-      const enabled = visible(parts.providerId, parts.modelId)
+      const decision = engine.inspect(parts.providerId, parts.modelId, { poolName: effectivePool })
       const inPool = keys === null || keys.has(row.key)
       out.push({
         key: row.key,
@@ -3806,9 +4195,14 @@ export function apply(ctx, entryConfig = {}) {
         latencyMs: health?.latencyMs ?? null,
         checkedAt: health?.checkedAt ?? 0,
         message: String(health?.message ?? '').slice(0, 160),
-        enabled,
+        enabled: decision.enabled === true,
         inPool,
-        usable: enabled && inPool,
+        usable: decision.usable === true && inPool,
+        available: decision.available === true && inPool,
+        reason: decision.usable === true && inPool ? 'ok' : inPool ? decision.reason : 'not-in-pool',
+        disabledMessage: decision.usable === true && inPool ? '' : decision.disabledMessage,
+        globalDisabled: decision.globalDisabled === true,
+        localDisabled: decision.localDisabled === true,
       })
     }
     return healthyOnly ? out.filter((row) => row.usable) : out
@@ -3818,7 +4212,9 @@ export function apply(ctx, entryConfig = {}) {
     const current = normalizeRoute(body?.current ?? body)
     const includeCurrent = body?.includeCurrent === true
     const minWindow = Number(body?.needWindow ?? body?.minWindow) || 0
-    const keys = poolRestriction(typeof body?.pool === 'string' ? body.pool : '')
+    const requestedPool = typeof body?.pool === 'string' ? body.pool : ''
+    const keys = poolRestriction(requestedPool)
+    const effectivePool = requestedPool && keys !== null ? requestedPool : SESSION_POOL
     const tierLock = body?.tierLock ?? settings.pool?.tierLock ?? 'prefer'
     const rows = await liveRanking()
     const currentRank = current ? rankIndex().get(current.provider + '/' + current.model)?.rank : 0
@@ -3826,7 +4222,9 @@ export function apply(ctx, entryConfig = {}) {
     for (const row of rows) {
       const parts = splitPoolKey(row.key)
       if (!parts) continue
-      if (!visible(parts.providerId, parts.modelId)) continue
+      // Same decision as dispatch/bridge/panel: fresh verified success + every
+      // prerequisite (provider, global gate, catalog, deep gate, local gate).
+      if (engine.inspect(parts.providerId, parts.modelId, { poolName: effectivePool }).usable !== true) continue
       if (keys !== null && !keys.has(row.key)) continue
       if (current && parts.providerId === current.provider && parts.modelId === current.model && !includeCurrent) continue
       if (Array.isArray(body?.exclude) && body.exclude.includes(row.key)) continue
@@ -3871,13 +4269,9 @@ export function apply(ctx, entryConfig = {}) {
       return { ok: true, route, recorded: 'failure' }
     }
     // 成功报告只更新耗时：探测结论由探测写，真实成功不能伪造「刚测过」。
-    const p = providerState(route.provider)
-    p.models ??= {}
-    const previous = p.models[route.model] ?? { state: 'unknown' }
-    const latencyMs = Number(body.latencyMs) > 0 ? Math.round(Number(body.latencyMs)) : previous.latencyMs
-    p.models[route.model] = { ...previous, latencyMs, source: previous.source ?? 'runtime' }
-    await saveState().catch(() => {})
-    return { ok: true, route, recorded: 'success' }
+    if (!stateLoaded) await ensureLoaded()
+    const outcome = await engine.recordSuccess(route, Number(body.latencyMs) > 0 ? Number(body.latencyMs) : undefined)
+    return { ok: true, route, recorded: outcome.recorded === true ? 'success' : 'no-health-record' }
   }
 
   // 进程内契约的运行时自证（在 /v1/status 的 service 字段里回读）
@@ -3982,12 +4376,20 @@ export function apply(ctx, entryConfig = {}) {
           const modelId = url.searchParams.get('model') ?? ''
           const health = state.providers?.[providerId]?.models?.[modelId]
           if (!providerId || !modelId) return json(res, 400, { ok: false, error: 'provider and model are required' })
+          const requestedPool = url.searchParams.get('pool') ?? ''
+          const effectivePool = requestedPool && poolRestriction(requestedPool) !== null ? requestedPool : SESSION_POOL
+          const decision = engine.inspect(providerId, modelId, { poolName: effectivePool })
           return json(res, 200, {
             ok: true,
             provider: providerId,
             model: modelId,
+            pool: effectivePool === SESSION_POOL ? null : effectivePool,
             state: health?.state ?? 'unknown',
-            usable: visible(providerId, modelId),
+            usable: decision.usable === true,
+            available: decision.available === true,
+            enabled: decision.enabled === true,
+            reason: decision.reason,
+            disabledMessage: decision.disabledMessage,
             latencyMs: health?.latencyMs ?? null,
             checkedAt: health?.checkedAt ?? 0,
             message: String(health?.message ?? '').slice(0, 160),
@@ -4010,26 +4412,33 @@ export function apply(ctx, entryConfig = {}) {
             const outcome = await deletePoolByName(name)
             return json(res, outcome.ok ? 200 : 400, outcome)
           }
-          const pool = ensurePool(name)
-          if (pool.name === SESSION_POOL && (Array.isArray(body.models) || Array.isArray(body.add) || Array.isArray(body.remove))) {
+          const action = typeof body.action === 'string' ? body.action : ''
+          const membershipWrite = Array.isArray(body.models) || Array.isArray(body.add) || Array.isArray(body.remove)
+          if (name === SESSION_POOL && (membershipWrite || action === 'add' || action === 'remove')) {
             return json(res, 400, {
               ok: false,
               error: 'the default pool has no membership list; switch a model off with /toggle instead',
             })
           }
-          if (Array.isArray(body.models)) {
-            pool.models = body.models.filter((key) => typeof key === 'string' && splitPoolKey(key))
+          if (action) {
+            if (!POOL_ACTIONS.has(action)) return json(res, 400, { ok: false, error: 'unknown pool action' })
+            const keys = Array.isArray(body.keys) ? body.keys : []
+            const outcome = await runPoolAction(name, action, keys, { why: body.why })
+            if (outcome.ok === false) return json(res, 400, { ok: false, ...outcome })
+            notifyCatalogChanged({ immediate: true })
+            ctx.emit?.('model-health/pool', { name, action, changed: [action] })
+            return json(res, 200, { ok: true, ...outcome, pool: poolViewOf(name), ...poolSnapshot(name) })
           }
-          if (Array.isArray(body.add)) restoreToPool(pool, body.add)
-          if (Array.isArray(body.remove)) removeFromPool(pool, body.remove, body.why ?? 'api')
-          for (const key of ['autoMode', 'enforce', 'restrictWhenEmpty']) {
-            if (typeof body[key] === 'boolean') pool[key] = body[key]
+          const updated = await applyLegacyPoolUpdate(name, body)
+          if (updated.ok === false) return json(res, 400, { ok: false, error: updated.error })
+          if (updated.changed.length > 0) {
+            notifyCatalogChanged({ immediate: true })
+            ctx.emit?.('model-health/pool', { name, changed: updated.changed })
+            if (name !== SESSION_POOL && (updated.changed.includes('add') || updated.changed.includes('models'))) {
+              void probePetPool('pool-change', poolOf(name).models).catch(() => {})
+            }
           }
-          if (typeof body.tierLock === 'string') pool.tierLock = body.tierLock
-          pool.updatedAt = Date.now()
-          await saveState()
-          ctx.emit?.('model-health/pool', { name, changed: Object.keys(body) })
-          return json(res, 200, { ok: true, ...poolView(pool, { healthOf: (p, m) => state.providers?.[p]?.models?.[m], rankOf }) })
+          return json(res, 200, { ok: true, pool: poolViewOf(name), ...poolSnapshot(name) })
         }
         if (action === 'bind') {
           const body = (await readJson(req)) ?? {}
@@ -4098,11 +4507,19 @@ export function apply(ctx, entryConfig = {}) {
           const route = normalizeRoute(input)
           if (!route) return { ok: false, error: 'health needs { provider, model }' }
           const health = state.providers?.[route.provider]?.models?.[route.model]
+          const requestedPool = typeof input.pool === 'string' ? input.pool : ''
+          const effectivePool = requestedPool && poolRestriction(requestedPool) !== null ? requestedPool : SESSION_POOL
+          const decision = engine.inspect(route.provider, route.model, { poolName: effectivePool })
           return {
             ok: true,
             ...route,
+            pool: effectivePool === SESSION_POOL ? null : effectivePool,
             state: health?.state ?? 'unknown',
-            usable: visible(route.provider, route.model),
+            usable: decision.usable === true,
+            available: decision.available === true,
+            enabled: decision.enabled === true,
+            reason: decision.reason,
+            disabledMessage: decision.disabledMessage,
             latencyMs: health?.latencyMs ?? null,
             checkedAt: health?.checkedAt ?? 0,
             rank: rankOf(route.provider, route.model) ?? null,
@@ -4126,21 +4543,30 @@ export function apply(ctx, entryConfig = {}) {
             if (!outcome.ok) return outcome
             return { ok: true, deleted: outcome.deleted, pools: outcome.pools }
           }
-          const pool = ensurePool(name)
-          if (pool.name === SESSION_POOL && (Array.isArray(input.models) || Array.isArray(input.add) || Array.isArray(input.remove))) {
+          const action = typeof input.action === 'string' ? input.action : ''
+          const membershipWrite = Array.isArray(input.models) || Array.isArray(input.add) || Array.isArray(input.remove)
+          if (name === SESSION_POOL && (membershipWrite || action === 'add' || action === 'remove')) {
             return { ok: false, error: 'the default pool has no membership list; switch a model off with toggle instead' }
           }
-          if (Array.isArray(input.models)) pool.models = input.models.filter((key) => typeof key === 'string' && splitPoolKey(key))
-          if (Array.isArray(input.add)) restoreToPool(pool, input.add)
-          if (Array.isArray(input.remove)) removeFromPool(pool, input.remove, input.why ?? 'api')
-          for (const key of ['autoMode', 'enforce', 'restrictWhenEmpty']) {
-            if (typeof input[key] === 'boolean') pool[key] = input[key]
+          if (action) {
+            if (!POOL_ACTIONS.has(action)) return { ok: false, error: 'unknown pool action' }
+            const keys = Array.isArray(input.keys) ? input.keys : []
+            const outcome = await runPoolAction(name, action, keys, { why: input.why })
+            if (outcome.ok === false) return outcome
+            notifyCatalogChanged({ immediate: true })
+            ctx.emit?.('model-health/pool', { name, action, changed: [action] })
+            return { ok: true, ...outcome, pool: poolViewOf(name), ...poolSnapshot(name) }
           }
-          if (typeof input.tierLock === 'string') pool.tierLock = input.tierLock
-          pool.updatedAt = Date.now()
-          await saveState()
-          ctx.emit?.('model-health/pool', { name, changed: Object.keys(input) })
-          return { ok: true, pool: poolView(pool, { healthOf: (p, m) => state.providers?.[p]?.models?.[m], rankOf }) }
+          const updated = await applyLegacyPoolUpdate(name, input)
+          if (updated.ok === false) return updated
+          if (updated.changed.length > 0) {
+            notifyCatalogChanged({ immediate: true })
+            ctx.emit?.('model-health/pool', { name, changed: updated.changed })
+            if (name !== SESSION_POOL && (updated.changed.includes('add') || updated.changed.includes('models'))) {
+              void probePetPool('pool-change', poolOf(name).models).catch(() => {})
+            }
+          }
+          return { ok: true, pool: poolViewOf(name), ...poolSnapshot(name) }
         },
         bindSession: async (input = {}) => {
           const sessionId = String(input.sessionId ?? '')

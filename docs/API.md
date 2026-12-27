@@ -302,7 +302,7 @@ const res = await client.chat.completions.create({ model: 'auto', messages: [...
 ```
 
 - `GET /v1/models`、`POST /v1/chat/completions`，`Authorization: Bearer <key>` 或 `x-api-key` 均可。
-- `model: "auto"` 走轮转挑选；给具体 `provider/model` 则先试它，失败仍会自动换。
+- `model: "auto"` 沿用上次跑通的健康模型（sticky），只有报错/失效才自动切到下一个；给具体 `provider/model` 则先试它，失败仍会自动换。
 - `GET /health` 不需要 Key（只回 `{ok, lane, served}`，不泄露任何配置），方便探活。
 - 局域网中继默认关闭；开启后绑 `0.0.0.0`、使用**独立**的 LAN Key，面板会列出本机所有 IPv4 地址。
 - 配置接口：`GET/POST /api/model-health/bridge/config`

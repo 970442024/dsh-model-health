@@ -4,6 +4,33 @@ All notable changes to this project are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.4-local.1] — 2026-12-28
+
+Local patch for the model pool editor and one availability source of truth.
+
+### Added
+
+- **Unified health engine** (`lib/engine.js`, `lib/health-policy.js`): one conservative
+  decision for dispatch, HTTP `/v1`, the in-process contract, the bridge, failover and the
+  panel. A model is usable only with a fresh, strictly successful probe and every
+  prerequisite met; provider facts fail closed (`provider-unknown`).
+- **Named-pool member actions**: `POST /pools` (also `/v1/pools` and contract `setPool`)
+  now applies `{ name, action, keys }` for `add` / `remove` / `pause` / `resume` / `retry`.
+  Automatic pauses keep the member in place; manual pauses survive automatic recovery.
+- **Pool UI helpers** (`lib/pool-ui.js`): snapshot counters, strict row classification,
+  batch plans and honest outcome notices shared by `client.js`.
+- **Pool editor upgrades**: multi-select add and remove for named pools, per-provider
+  batch on/off and optimistic switches in the health panel, authoritative snapshots
+  (`rows` / `candidates` / `counts`) returned by every pool mutation.
+
+### Changed
+
+- Pool snapshots carry retained `rows` (pauses included), addable `candidates` and
+  `counts`; unavailable results (`error` / `invalid` / `throttled` / `timeout`) auto-close
+  the model while `unknown` leaves the gate untouched.
+- `/toggle` batch returns the updated default-pool snapshot and broadcasts visibility
+  changes immediately for explicit user actions.
+
 ## [0.3.4] — 2026-12-09
 
 A real incident: a network outage, a generic “continue” nudge, two failed switches, and a

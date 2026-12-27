@@ -8,6 +8,7 @@
 - 自动检测：探测本机已配置的**所有**厂商与模型，只用真实请求，不写死任何厂商名
 - 自动切换：挂载在 agent/request、request-error、ctx.llm.stream、ctx.llm.prepareCall 四处，面板、
   headless、ACP、SDK、子代理全部覆盖，不需要逐个适配
+- 侧桥 failover：默认沿用上次跑通的健康模型（sticky），只有报错/失效才自动切换，不在每个请求间轮转
 - 持续任务：切换后由系统发起「继续」；输出撞上限自动续写；断网静默等待恢复后自动续跑
 - 对外契约：进程内 `ctx.get('modelHealth')`、HTTP `/api/model-health/v1/*`、OpenAI 兼容
   `/api/model-health/bridge/v1/*` 三种等价通道
@@ -175,6 +176,7 @@ baseURL = '<host>/api/model-health/bridge/v1'                 // 挂在宿主端
 ```
 
 本地转发有独立端口与 API Key，可选择性开启局域网中继（独立 Key）。
+`model: 'auto'` 会沿用上次跑通的健康模型（sticky），报错/失效才自动切换，不会每个请求轮流换上游。
 配置与自证：`GET/POST /api/model-health/bridge/config`。
 
 ## 数据与隐私

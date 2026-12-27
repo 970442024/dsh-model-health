@@ -21,7 +21,7 @@
 | --- | --- | --- | --- |
 | **进程内**（推荐） | DSH 插件、子代理 | `inject: ['modelHealth']` → `ctx.modelHealth` | 由调用方决定（见 6） |
 | **HTTP JSON** | 本地脚本、别的语言写的服务 | `http://127.0.0.1:<port>/api/model-health/v1/*` | 只在你调 `pick` 时给建议，不改变任何在途请求 |
-| **OpenAI 兼容侧桥** | 任何 OpenAI SDK / 现有本地服务 | `.../api/model-health/bridge/v1` | **是**：轮转挑候选，失败自动换下一个 |
+| **OpenAI 兼容侧桥** | 任何 OpenAI SDK / 现有本地服务 | `.../api/model-health/bridge/v1` | **是**：沿用当前在位的健康模型，报错自动换下一个（不在请求间轮转） |
 
 三种通道返回的形状完全一致：`route` 永远是 `{ provider, model }`，失败永远是 `{ ok: false, error }`，
 **不抛异常**，也**不写宿主配置**（写配置会热重载插件图，打断正在跑的会话）。
@@ -137,7 +137,7 @@ const client = new OpenAI({
 await client.chat.completions.create({ model: 'auto', messages })
 ```
 
-- `model: 'auto'` → 轮转挑候选；`model: '<provider>/<model>'` → 先试它，失败仍换。
+- `model: 'auto'` → 沿用上次跑通的健康模型（sticky），报错/失效才自动换下一个；`model: '<provider>/<model>'` → 先试它，失败仍换。
 - 侧桥会把成功/失败回写到健康表，**不需要**你再调 `report`。
 - 只借某几个模型：建一个池，配置 `bridge.pool: "<池名>"`，`/models` 会同步收窄。
 - 不想多开端口：把 `baseURL` 换成 `http://127.0.0.1:19387/api/model-health/bridge/v1`，
@@ -204,7 +204,7 @@ curl -s localhost:19387/api/model-health/v1/consumers | jq
 | 接入方在 `agent/request` 里调 `pick` 并 `next(config)` | **接入方自己** | 它愿意每轮都挑就是全自动；只想在失败时挑就只在失败时调 |
 | 会话开了「自动」（输入框右下胶囊） | 本插件 | 每轮挑最强可用，跨轮保持，用户手选优先、失败照切；官方选择器被锁 |
 | 会话绑定的池 `autoMode: true`（默认 `pet` 池） | 本插件（强制） | 效果同上，并且 `enforce: true` 时会把池外模型改回池内 |
-| 走侧桥 | 侧桥 | 轮转 + 失败换下一个，调用方什么都不用做 |
+| 走侧桥 | 侧桥 | 沿用上次跑通的模型 + 报错自动换下一个（sticky failover），调用方什么都不用做 |
 
 ### 6.1 「自动」有两种强度
 

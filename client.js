@@ -3,6 +3,562 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
+
+/* pool-ui:begin */
+/* Pure, dependency-free pool presentation helpers. lib/pool-ui.js is the source of truth; the block between these markers is copied verbatim into client.js (inside factory, where no ESM module syntax is allowed). test/pool-ui.test.mjs fails on any drift. */
+
+const POOL_MESSAGE_KEYS = [
+  'poolBadgeAvailable',
+  'poolBadgeCooling',
+  'poolBadgeTimeout',
+  'poolBadgeUnverified',
+  'poolBadgeFailed',
+  'poolBadgeOffline',
+  'poolBadgeDeepFailed',
+  'poolBadgeProviderMissing',
+  'poolBadgeProviderDisabled',
+  'poolBadgeNotAvailable',
+  'poolBadgePausedManual',
+  'poolBadgePausedAuto',
+  'poolBadgePausedUnknown',
+  'poolBadgeGlobalManual',
+  'poolBadgeGlobalAuto',
+  'poolBadgeGlobalUnknown',
+  'poolActionPause',
+  'poolActionResume',
+  'poolActionRetry',
+  'poolActionRemove',
+  'poolActionAdd',
+  'poolActionBlocked',
+  'poolActionConfirmRemove',
+  'poolActionCancel',
+  'poolTitlePause',
+  'poolTitleResume',
+  'poolTitleRetry',
+  'poolTitleRemove',
+  'poolTitleAdd',
+  'poolTitleBlocked',
+  'poolTitleDefaultOn',
+  'poolTitleDefaultOff',
+  'poolBatchPause',
+  'poolBatchResume',
+  'poolBatchRetry',
+  'poolRemoveConfirm',
+  'poolRetainedHint',
+  'poolStatusEnabled',
+  'poolStatusPaused',
+  'poolStatusAutoPaused',
+  'poolStatusManualPaused',
+  'poolStatusUnavailable',
+  'poolSaved',
+  'poolSavedUnknown',
+  'poolNoticeAccepted',
+  'poolNoticePaused',
+  'poolNoticeResumedAll',
+  'poolNoticeResumedSome',
+  'poolNoticeNotResumed',
+  'poolNoticeRetryRecovered',
+  'poolNoticeRetryNone',
+  'poolNoticeRetryPending',
+  'poolNoticeAdded',
+  'poolNoticeAddNone',
+  'poolNoticeRemoved',
+  'poolNoticeRemovedAll',
+  'poolNoticeNotRemoved',
+  'poolNoticeRemoveRequested',
+  'poolNoticeUnconfirmed',
+  'poolNoticeDefaultOn',
+  'poolNoticeDefaultOff',
+  'poolAddTitle',
+  'poolAddHint',
+  'poolNoAddable',
+  'poolStatusDisabled',
+  'poolStatusGlobal',
+]
+
+const NAMED_ACTIONS = ['pause', 'resume', 'retry', 'remove', 'add']
+
+function wholeNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null
+}
+
+function keyList(keys) {
+  if (!Array.isArray(keys)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of keys) {
+    if (typeof item !== 'string' || item === '' || seen.has(item)) continue
+    seen.add(item)
+    out.push(item)
+  }
+  return out
+}
+
+/** Numeric length of a server list/counter field; null when the field is absent. */
+function countValue(value) {
+  if (Array.isArray(value)) return value.length
+  const direct = wholeNumber(value)
+  if (direct !== null) return direct
+  if (value && typeof value === 'object') {
+    const inner = wholeNumber(value.count)
+    if (inner !== null) return inner
+    return Object.keys(value).length
+  }
+  return null
+}
+
+/** The updated snapshot carried by a POST response (top level or {snapshot}). */
+function snapshotOf(out) {
+  if (!out || typeof out !== 'object') return null
+  const candidate = out.snapshot && typeof out.snapshot === 'object' ? out.snapshot : out
+  return Array.isArray(candidate.rows) || Array.isArray(candidate.candidates) ? candidate : null
+}
+
+/** verified/failed/retried/pending (and removal counters) as numbers or null. */
+function measureOutcome(out) {
+  const outer = out && typeof out === 'object' ? out : {}
+  const snap = outer.snapshot && typeof outer.snapshot === 'object' ? outer.snapshot : outer
+  const read = (name) => {
+    const top = countValue(outer[name])
+    if (top !== null) return top
+    return snap === outer ? null : countValue(snap[name])
+  }
+  return {
+    verified: read('verified'),
+    failed: read('failed'),
+    retried: read('retried'),
+    pending: read('pending'),
+    removed: read('removed'),
+    added: read('added'),
+  }
+}
+
+function normalizeRow(row, options) {
+  const key = String(row.key ?? '')
+  const slash = key.indexOf('/')
+  const providerId = row.providerId ?? row.provider ?? (slash >= 0 ? key.slice(0, slash) : '')
+  const modelId = row.modelId ?? row.model ?? (slash >= 0 ? key.slice(slash + 1) : key)
+  const forcedMember = options.forceMember === true
+  const rawDisabled = row.disabled === true || row.enabled === false
+  const disabled = forcedMember ? false : rawDisabled
+  const enabled = !disabled
+  const globalDisabled = row.globalDisabled === true
+  const globalDisabledBy = globalDisabled
+    ? (row.globalDisabledBy === 'manual' ? 'manual' : row.globalDisabledBy === 'auto' ? 'auto' : '')
+    : ''
+  const by = disabled ? (row.disabledBy === 'manual' || row.disabledBy === 'auto' ? row.disabledBy : '') : ''
+  const legacy = options.legacy === true
+  const available = forcedMember
+    ? row.available === true
+    : legacy
+      ? row.available === true || (row.available === undefined && row.usable === true)
+      : row.available === true
+  const inPool = forcedMember ? true : row.inPool !== false
+  return {
+    ...row,
+    key,
+    providerId,
+    modelId,
+    provider: providerId,
+    model: modelId,
+    enabled,
+    disabled,
+    disabledBy: by,
+    disabledReason: disabled ? String(row.disabledReason ?? '') : '',
+    disabledAt: disabled ? row.disabledAt ?? 0 : 0,
+    usable: row.usable,
+    available,
+    reason: String(row.reason ?? ''),
+    rawState: String(row.rawState ?? row.state ?? ''),
+    message: String(row.message ?? ''),
+    disabledMessage: String(row.disabledMessage ?? ''),
+    globalDisabled,
+    globalDisabledBy,
+    inPool,
+    legacy,
+  }
+}
+
+/**
+ * The retained roster. New snapshots always use `rows` (including default).
+ * A legacy snapshot without rows is narrowed to what it can prove: named
+ * pools only know their old selected members; default maps its candidates.
+ */
+function normalizeRows(data, options = {}) {
+  if (!data || typeof data !== 'object') return []
+  const defaultPool = options.defaultPool ?? data.default === true
+  if (Array.isArray(data.rows)) {
+    return data.rows
+      .filter((row) => row && typeof row === 'object' && typeof row.key === 'string' && row.key !== '')
+      .map((row) => normalizeRow(row, { defaultPool, legacy: false }))
+  }
+  const candidates = Array.isArray(data.candidates) ? data.candidates : []
+  if (defaultPool) {
+    return candidates
+      .filter((row) => row && typeof row === 'object' && typeof row.key === 'string' && row.key !== '')
+      .map((row) => normalizeRow(row, { defaultPool: true, legacy: true }))
+  }
+  const selected = new Set(Array.isArray(data.selected) ? data.selected : [])
+  return candidates
+    .filter((row) => row && typeof row === 'object' && selected.has(row.key))
+    .map((row) => normalizeRow(row, { defaultPool: false, legacy: true, forceMember: true }))
+}
+
+/**
+ * Optional add path for a named pool: only explicit, healthy catalog entries
+ * outside the roster. Server snapshots without candidates offer no add rows;
+ * an available flag alone is never enough (it describes pool-local enablement).
+ */
+function addableRows(data) {
+  if (!data || typeof data !== 'object' || !Array.isArray(data.rows) || !Array.isArray(data.candidates)) return []
+  const roster = new Set(normalizeRows(data).map((row) => row.key))
+  return data.candidates
+    .filter((row) => row && typeof row === 'object' && typeof row.key === 'string' && row.key !== '')
+    .filter((row) => !roster.has(row.key) && row.inPool !== true && row.globalDisabled !== true
+      && row.enabled !== false && row.disabled !== true && row.usable === true
+      && (row.available === true || row.available === undefined))
+    .map((row) => ({ ...normalizeRow(row, { legacy: false }), inPool: false, addable: true }))
+}
+
+/** Counts from the snapshot itself; rows are authoritative when counters are absent. */
+function poolCounts(data, options = {}) {
+  if (!data || typeof data !== 'object') {
+    return {
+      memberCount: null,
+      totalCount: null,
+      enabledCount: null,
+      availableCount: null,
+      disabledCount: null,
+      autoDisabledCount: null,
+      manualDisabledCount: null,
+      rowsCount: null,
+      authoritative: false,
+    }
+  }
+  // Candidates alone are only an authoritative roster for the default pool (or
+  // old selected-only snapshots); a bare candidate list proves nothing.
+  const defaultPool = options.defaultPool ?? data.default === true
+  const hasRows = Array.isArray(data.rows)
+  const canDerive = hasRows || defaultPool === true || Array.isArray(data.selected)
+  const rows = canDerive ? normalizeRows(data, { ...options, defaultPool }) : null
+  const nested = data.counts && typeof data.counts === 'object' ? data.counts : {}
+  const count = (name) => wholeNumber(data[name]) ?? wholeNumber(nested[name])
+  const derived = rows !== null
+  const total = count('memberCount') ?? count('totalCount') ?? (derived ? rows.length : null)
+  const enabled = count('enabledCount') ?? (derived ? rows.filter((row) => row.enabled && !row.globalDisabled).length : null)
+  const available = count('availableCount')
+    ?? (derived ? rows.filter((row) => row.enabled && !row.globalDisabled && row.inPool !== false && row.available === true
+      && (row.legacy ? row.usable !== false : row.usable === true)).length : null)
+  const autoDisabled = count('autoDisabledCount') ?? (derived ? rows.filter((row) => !row.enabled && row.disabledBy === 'auto').length : null)
+  const manualDisabled = count('manualDisabledCount') ?? (derived ? rows.filter((row) => !row.enabled && row.disabledBy === 'manual').length : null)
+  const disabled = count('disabledCount') ?? (derived ? rows.filter((row) => !row.enabled || row.inPool === false).length : null)
+  return {
+    memberCount: total,
+    totalCount: total,
+    enabledCount: enabled,
+    availableCount: available,
+    disabledCount: disabled,
+    autoDisabledCount: autoDisabled,
+    manualDisabledCount: manualDisabled,
+    rowsCount: derived ? rows.length : null,
+    authoritative: hasRows,
+  }
+}
+
+/** Tab/list summary: the badge is enabledCount, never the compatibility `count`. */
+function summaryCounts(item) {
+  if (!item || typeof item !== 'object') {
+    return { enabledCount: null, memberCount: null, availableCount: null, disabledCount: null, display: 0, legacy: true }
+  }
+  const enabledCount = wholeNumber(item.enabledCount)
+  const memberCount = wholeNumber(item.memberCount) ?? wholeNumber(item.totalCount)
+  const availableCount = wholeNumber(item.availableCount)
+  const disabledCount = wholeNumber(item.disabledCount)
+  const legacyCount = wholeNumber(item.count)
+  return {
+    enabledCount,
+    memberCount,
+    availableCount,
+    disabledCount,
+    display: enabledCount ?? legacyCount ?? 0,
+    legacy: enabledCount === null,
+  }
+}
+
+const REASON_BADGES = {
+  throttled: ['poolBadgeCooling', 'cooling'],
+  timeout: ['poolBadgeTimeout', 'timeout'],
+  unprobed: ['poolBadgeUnverified', 'unverified'],
+  unknown: ['poolBadgeUnverified', 'unverified'],
+  'not-ok': ['poolBadgeUnverified', 'unverified'],
+  invalid: ['poolBadgeFailed', 'failed'],
+  error: ['poolBadgeFailed', 'failed'],
+  offline: ['poolBadgeOffline', 'offline'],
+  deep: ['poolBadgeDeepFailed', 'deep'],
+  'provider-missing': ['poolBadgeProviderMissing', 'provider-missing'],
+  'provider-disabled': ['poolBadgeProviderDisabled', 'provider-disabled'],
+}
+
+/**
+ * One row's presentation. Precedence: model-wide gate → local pause → strict
+ * availability. A global disable is never labelled as a member pause.
+ */
+function classifyRow(row, options = {}) {
+  const defaultPool = options.defaultPool === true
+  const badge = (badgeKey, extra = {}) => ({ badgeKey, ...extra })
+  if (row.globalDisabled === true) {
+    const by = row.globalDisabledBy === 'manual' ? 'manual' : row.globalDisabledBy === 'auto' ? 'auto' : 'unknown'
+    return badge(by === 'manual' ? 'poolBadgeGlobalManual' : by === 'auto' ? 'poolBadgeGlobalAuto' : 'poolBadgeGlobalUnknown', {
+      kind: 'global-disabled',
+      group: 'global',
+      by,
+      tone: 'bad',
+      detail: row.disabledMessage || row.disabledReason || row.message || '',
+    })
+  }
+  if (row.disabled === true || row.enabled === false) {
+    const by = row.disabledBy === 'manual' ? 'manual' : row.disabledBy === 'auto' ? 'auto' : 'unknown'
+    const reason = by === 'manual' ? 'paused-manual' : by === 'auto' ? 'paused-auto' : 'paused-unknown'
+    const rawReason = row.disabledReason && row.disabledReason !== 'user' ? row.disabledReason : ''
+    const detail = row.disabledMessage || rawReason || row.message || ''
+    if (defaultPool) return badge('poolModelOff', { kind: 'off', group: 'off', by, tone: 'warn', detail })
+    if (by === 'manual') return badge('poolBadgePausedManual', { kind: reason, group: 'paused', by, tone: 'warn', detail })
+    if (by === 'auto') return badge('poolBadgePausedAuto', { kind: reason, group: 'paused', by, tone: 'warn', detail })
+    return badge('poolBadgePausedUnknown', { kind: reason, group: 'paused', by, tone: 'warn', detail })
+  }
+  if (row.available === true && (row.legacy ? row.usable !== false : row.usable === true)) {
+    return badge('poolBadgeAvailable', { kind: 'available', group: 'available', by: '', tone: 'ok', detail: '' })
+  }
+  const code = row.reason || row.rawState || ''
+  const mapped = REASON_BADGES[code]
+  const detail = row.disabledMessage || row.message || row.disabledReason || ''
+  return badge(mapped ? mapped[0] : 'poolBadgeNotAvailable', {
+    kind: 'enabled-unavailable',
+    group: 'unavailable',
+    by: '',
+    tone: 'warn',
+    reason: mapped ? mapped[1] : 'not-available',
+    detail,
+  })
+}
+
+/** What the row's main switch does. Named pools only ever get member actions. */
+function rowOperation(row, options = {}) {
+  const key = row.key
+  if (options.defaultPool === true) {
+    return { kind: 'toggle', action: 'toggle', enabled: !row.enabled, titleKey: row.enabled ? 'poolTitleDefaultOff' : 'poolTitleDefaultOn' }
+  }
+  if (row.globalDisabled === true) return { kind: 'blocked', action: null, disabled: true, titleKey: 'poolTitleBlocked' }
+  if (row.inPool === false) {
+    if (row.addable === true) return { kind: 'member', action: 'add', titleKey: 'poolTitleAdd' }
+    return { kind: 'none', action: null, titleKey: 'poolTitleBlocked' }
+  }
+  if (row.disabled === true || row.enabled === false) {
+    if (row.disabledBy === 'manual') return { kind: 'member', action: 'resume', titleKey: 'poolTitleResume' }
+    if (row.disabledBy === 'auto') return { kind: 'member', action: 'retry', titleKey: 'poolTitleRetry' }
+    return { kind: 'blocked', action: null, disabled: true, titleKey: 'poolTitleBlocked' }
+  }
+  return { kind: 'member', action: 'pause', titleKey: 'poolTitlePause' }
+}
+
+/** Removing is explicit and named-only; default is a virtual pool. */
+function canRemoveRow(row, options = {}) {
+  return options.defaultPool !== true && row.inPool === true
+}
+
+function buildActionPayload(name, action, keys, extra = {}) {
+  if (typeof name !== 'string' || name === '' || name === 'session') return null
+  if (!NAMED_ACTIONS.includes(action)) return null
+  const list = keyList(keys)
+  if (list.length === 0) return null
+  const payload = { name, action, keys: list }
+  if (typeof extra?.why === 'string' && extra.why !== '') payload.why = extra.why
+  return payload
+}
+
+function buildTogglePayload(keys, enabled) {
+  const list = keyList(keys)
+  if (list.length === 0) return null
+  return { keys: list, enabled: enabled === true }
+}
+
+/**
+ * Batch plans over the complete filtered+sorted set (callers must not slice by
+ * the visual limit). Pausing is non-destructive; resume targets manual pauses;
+ * retry targets automatic pauses; only remove drops retained members.
+ */
+function planBatch(rows, action, options = {}) {
+  if (!Array.isArray(rows)) return { kind: 'none', action: null, keys: [], count: 0, needsConfirm: false }
+  const defaultPool = options.defaultPool === true
+  const list = rows
+  if (defaultPool) {
+    if (action === 'on' || action === 'add') {
+      const keys = keyList(list.filter((row) => row.enabled === false).map((row) => row.key))
+      return { kind: 'toggle', action: 'on', enabled: true, keys, count: keys.length, needsConfirm: false }
+    }
+    if (action === 'off' || action === 'remove') {
+      const keys = keyList(list.filter((row) => row.enabled === true).map((row) => row.key))
+      return { kind: 'toggle', action: 'off', enabled: false, keys, count: keys.length, needsConfirm: false }
+    }
+    return { kind: 'none', action: null, keys: [], count: 0, needsConfirm: false }
+  }
+  if (action === 'add') {
+    const keys = keyList(list.filter((row) => row.addable === true && row.inPool === false && row.available === true).map((row) => row.key))
+    return { kind: 'action', action: 'add', keys, count: keys.length, needsConfirm: false }
+  }
+  if (!NAMED_ACTIONS.includes(action)) return { kind: 'none', action: null, keys: [], count: 0, needsConfirm: false }
+  let keys
+  if (action === 'remove') {
+    keys = keyList(list.filter((row) => canRemoveRow(row, { defaultPool: false })).map((row) => row.key))
+  } else if (action === 'pause') {
+    keys = keyList(list.filter((row) => row.inPool === true && row.enabled === true && row.globalDisabled !== true).map((row) => row.key))
+  } else if (action === 'resume') {
+    keys = keyList(list.filter((row) => row.inPool === true && row.enabled === false && row.disabledBy === 'manual' && row.globalDisabled !== true).map((row) => row.key))
+  } else {
+    keys = keyList(list.filter((row) => row.inPool === true && row.enabled === false && row.disabledBy === 'auto' && row.globalDisabled !== true).map((row) => row.key))
+  }
+  return { kind: 'action', action, keys, count: keys.length, needsConfirm: action === 'remove' }
+}
+
+/** Pure filtering; status never rewrites the underlying rows or server counts. */
+function filterRows(rows, options = {}) {
+  const list = Array.isArray(rows) ? rows : []
+  const q = String(options.query ?? '').trim().toLowerCase()
+  const provider = String(options.provider ?? '')
+  const status = String(options.status ?? 'all')
+  const sortBy = String(options.sortBy ?? 'tier')
+  const filtered = list.filter((row) => {
+    if (q) {
+      const haystack = `${row.model ?? ''} ${row.provider ?? ''} ${row.key ?? ''}`.toLowerCase()
+      if (!haystack.includes(q)) return false
+    }
+    if (provider && row.provider !== provider) return false
+    const defaultPool = options.defaultPool === true
+    const view = classifyRow(row, { defaultPool })
+    if (status === 'usable') {
+      if (defaultPool) {
+        return row.enabled === true && row.disabled !== true && row.available === true
+          && (row.legacy ? row.usable !== false : row.usable === true)
+      }
+      return row.inPool !== false && view.kind === 'available'
+    }
+    if (status === 'selected' || status === 'enabled') return row.enabled === true && row.disabled !== true
+    if (status === 'unselected' || status === 'disabled') return row.enabled === false || row.disabled === true
+    if (status === 'paused') return view.group === 'paused'
+    if (status === 'auto' || status === 'autoPaused') return view.kind === 'paused-auto'
+    if (status === 'manual' || status === 'manualPaused') return view.kind === 'paused-manual'
+    if (status === 'unavailable') return view.kind === 'enabled-unavailable'
+    if (status === 'global') return view.kind === 'global-disabled'
+    return true
+  })
+  const latency = (row) => (typeof row.latencyMs === 'number' && Number.isFinite(row.latencyMs) ? row.latencyMs : null)
+  return filtered.slice().sort((a, b) => {
+    if (sortBy === 'name') return String(a.model ?? '').localeCompare(String(b.model ?? '')) || String(a.key).localeCompare(String(b.key))
+    if (sortBy === 'latency') {
+      const la = latency(a)
+      const lb = latency(b)
+      if (la === null && lb === null) return String(a.key).localeCompare(String(b.key))
+      if (la === null) return 1
+      if (lb === null) return -1
+      return la - lb || String(a.key).localeCompare(String(b.key))
+    }
+    return (b.rank || 0) - (a.rank || 0) || (latency(a) ?? 1e9) - (latency(b) ?? 1e9) || String(a.key).localeCompare(String(b.key))
+  })
+}
+
+const dash = (value) => (value === null || value === undefined ? '—' : value)
+
+/**
+ * Turn a POST outcome into honest text. A raw server notice wins. Otherwise
+ * the returned snapshot decides what actually changed: resume/retry never
+ * claim a still-disabled row was enabled, and flags report enabledCount.
+ */
+function describeOutcome(out, options = {}) {
+  const t = typeof options.t === 'function' ? options.t : (key) => key
+  const action = options.action ?? 'save'
+  const name = options.name ?? ''
+  const requested = keyList(options.requested)
+  const outer = out && typeof out === 'object' ? out : {}
+  const snap = snapshotOf(out)
+  const counts = snap ? poolCounts(snap, { defaultPool: options.defaultPool === true }) : null
+  const rawNotice = typeof outer.notice === 'string' && outer.notice.trim() !== ''
+    ? outer.notice.trim()
+    : snap && typeof snap.notice === 'string' && snap.notice.trim() !== '' ? snap.notice.trim() : ''
+  if (rawNotice) return rawNotice
+  const metrics = measureOutcome(out)
+  const say = (key, params) => t(key, params)
+  if (action === 'save' || action === 'flag') {
+    let enabled = counts ? counts.enabledCount : null
+    if (enabled === null) enabled = wholeNumber(outer.enabledCount)
+    if (enabled === null) return say('poolSavedUnknown')
+    return say('poolSaved', {
+      name,
+      n: enabled,
+      total: dash(counts ? counts.memberCount : wholeNumber(outer.memberCount) ?? wholeNumber(outer.totalCount)),
+      ok: dash(counts ? counts.availableCount : wholeNumber(outer.availableCount)),
+    })
+  }
+  if (action === 'pause') {
+    if (!counts || counts.enabledCount === null) return say('poolNoticeAccepted', { n: requested.length, action })
+    return say('poolNoticePaused', {
+      n: counts.disabledCount ?? requested.length,
+      requested: requested.length,
+      name,
+      enabled: counts.enabledCount,
+      total: dash(counts.memberCount),
+      ok: dash(counts.availableCount),
+    })
+  }
+  if (action === 'resume' || action === 'retry') {
+    if (!snap || requested.length === 0) return say('poolNoticeAccepted', { n: requested.length, action })
+    const rows = normalizeRows(snap, { defaultPool: options.defaultPool === true })
+    const byKey = new Map(rows.map((row) => [row.key, row]))
+    const relevant = requested.map((key) => byKey.get(key)).filter(Boolean)
+    const recovered = relevant.filter((row) => row.enabled === true && row.disabled !== true && row.globalDisabled !== true).length
+    const rest = requested.length - recovered
+    const pending = metrics.pending !== null && metrics.pending > 0
+    // A missing requested key can never be counted as recovered or as still disabled.
+    if (relevant.length !== requested.length) return say('poolNoticeUnconfirmed')
+    const params = {
+      rest,
+      n: recovered,
+      verified: dash(metrics.verified),
+      failed: dash(metrics.failed),
+      retried: dash(metrics.retried),
+      pending: dash(metrics.pending),
+    }
+    if (action === 'resume') {
+      if (recovered === 0 && pending) return say('poolNoticeRetryPending', { rest, pending: metrics.pending, retried: dash(metrics.retried) })
+      if (recovered === requested.length) return say('poolNoticeResumedAll', { n: recovered })
+      if (recovered > 0) return say('poolNoticeResumedSome', { n: recovered, rest })
+      return say('poolNoticeNotResumed', { rest })
+    }
+    if (recovered > 0) return say('poolNoticeRetryRecovered', params)
+    if (pending) return say('poolNoticeRetryPending', { rest, pending: metrics.pending, retried: dash(metrics.retried) })
+    return say('poolNoticeRetryNone', params)
+  }
+  if (action === 'remove') {
+    if (!snap || requested.length === 0) return say('poolNoticeRemoveRequested', { n: requested.length })
+    const rows = normalizeRows(snap, { defaultPool: options.defaultPool === true })
+    const present = new Set(rows.filter((row) => row.inPool !== false).map((row) => row.key))
+    const remaining = requested.filter((key) => present.has(key)).length
+    const removed = requested.length - remaining
+    if (removed === 0) return say('poolNoticeNotRemoved', { n: remaining })
+    if (remaining === 0) return say('poolNoticeRemovedAll', { n: removed })
+    return say('poolNoticeRemoved', { n: removed, rest: remaining })
+  }
+  if (action === 'add') {
+    if (!snap || requested.length === 0) return say('poolNoticeAccepted', { n: requested.length, action })
+    const rows = normalizeRows(snap, { defaultPool: options.defaultPool === true })
+    const present = new Set(rows.filter((row) => row.inPool !== false).map((row) => row.key))
+    const added = requested.filter((key) => present.has(key)).length
+    const rest = requested.length - added
+    if (added === 0) return say('poolNoticeAddNone', { n: requested.length })
+    return say('poolNoticeAdded', { n: added, rest, ok: dash(counts ? counts.availableCount : null) })
+  }
+  return say('poolNoticeAccepted', { n: requested.length, action })
+}
+/* pool-ui:end */
     const { useCallback, useEffect, useRef, useState } = React
     // [@ 2026-12-09T18:05:00+08:00 | 浮层被输入框卡片裁掉,菜单必须挂到 body | 修复 | client.js#L2190 | 关联:ui-conversation/lib/client.js#DXuOLW_card]
     // 事故：Auto 菜单「跑到窗口边界并被遮挡」。根因不是定位算错，是它被渲染在输入框卡片内部，
@@ -136,21 +692,90 @@ window.__ModuleLoader__.load({
         petDeepFail: '深度测试失败（24 小时内）',
         poolTitle: '模型池',
         poolSubtitle:
-          '默认池就是全部可用模型，自动全部开启，可以逐个关闭；其它池由你自己新建，用来限定自动切换的范围',
-        poolCount: '已启用 {n} 个 · 当前可用 {ok} 个 · 候选 {total} 个（可用 {usable}）',
-        poolTabHint: '{name}：已启用 {n} 个',
+          '默认池就是全部模型，自动全部开启，可以逐个关闭；其它池由你自己新建，用来限定自动切换的范围，成员默认保留在池中',
+        poolCount: '已启用 {n} 个 · 当前可用 {ok} 个 · 已暂停 {paused} 个 · 成员 {total} 个',
+        poolTabHint: '{name}：已启用 {n} 个 · 成员 {total} 个 · 当前可用 {ok} 个',
         poolNewPlaceholder: '新池名称',
         poolCreate: '新建',
         poolAllModels: '全部可用模型',
         poolDelete: '删除',
         poolDeleteHint: '删除当前模型池「{name}」',
         poolDeleteReserved: '「全部可用模型」是默认池，不能删除',
-        poolDeleteConfirm: '删除模型池「{name}」？池内已勾选的模型会一起删除，会话绑定也会解除。',
+        poolDeleteConfirm: '删除模型池「{name}」？该池的成员名单与配置会一起删除，会话绑定也会解除。',
         poolDeleted: '已删除模型池「{name}」',
-        poolDefaultHint: '默认池 = 全部可用模型，自动全部开启；不想要某个模型就在这一行把它关掉（选择器和自动切换都会跳过它）。要限制自动切换范围，就新建一个池。',
+        poolDefaultHint: '默认池 = 全部模型，自动全部开启；不想要某个模型就在这一行把它关掉（选择器和自动切换都会跳过它），重新打开后仍要实测通过才算可用。要限制自动切换范围，就新建一个池。',
         poolModelOff: '已关闭',
+        poolBadgeAvailable: '当前可用（已实测通过）',
+        poolBadgeCooling: '限流或冷却中，暂不可用',
+        poolBadgeTimeout: '最近一次实测超时',
+        poolBadgeUnverified: '尚未实测，暂不可用',
+        poolBadgeFailed: '最近一次实测失败',
+        poolBadgeOffline: '厂商目录里已下线',
+        poolBadgeDeepFailed: '深度探测失败（24 小时内）',
+        poolBadgeProviderMissing: '厂商未配置',
+        poolBadgeProviderDisabled: '厂商已关闭',
+        poolBadgeNotAvailable: '当前不可用',
+        poolBadgePausedManual: '已手动暂停（仍保留在池中）',
+        poolBadgePausedAuto: '失败后自动暂停（仍在池中；重试并实测通过后才可用）',
+        poolBadgePausedUnknown: '已暂停（原因未知，仍保留在池中）',
+        poolBadgeGlobalManual: '已手动关闭全局开关',
+        poolBadgeGlobalAuto: '已被健康检测关闭全局开关',
+        poolBadgeGlobalUnknown: '全局开关已关闭',
+        poolActionPause: '暂停',
+        poolActionResume: '恢复',
+        poolActionRetry: '重试',
+        poolActionRemove: '移出',
+        poolActionAdd: '加入',
+        poolActionBlocked: '不可操作',
+        poolActionConfirmRemove: '确认移出',
+        poolActionCancel: '取消',
+        poolTitlePause: '暂停这个模型（保留在池中，不会移出）',
+        poolTitleResume: '恢复启用这个模型（保留在池中）',
+        poolTitleRetry: '重试并实测（通过后才可用）',
+        poolTitleRemove: '移出当前池（会先确认）',
+        poolTitleAdd: '加入当前池（加入后仍需实测通过才可用）',
+        poolTitleBlocked: '当前不可操作：全局开关已关闭、尚未入池或暂停原因不明',
+        poolTitleDefaultOn: '打开全局开关（实测通过后才显示为可用）',
+        poolTitleDefaultOff: '关闭全局开关（选择器和自动切换都会跳过它）',
+        poolBatchPause: '暂停筛选出的 {n} 个',
+        poolBatchResume: '恢复筛选出的 {n} 个',
+        poolBatchRetry: '重试筛选出的 {n} 个',
+        poolRemoveConfirm: '将以下 {n} 个模型移出当前池？移出后不再属于此池；仅暂停不会移出。',
+        poolRetainedHint: '暂停只停用该模型，仍保留在池中，可以随时恢复或重试。',
+        poolStatusEnabled: '已启用',
+        poolStatusPaused: '已暂停（池内）',
+        poolStatusAutoPaused: '自动暂停',
+        poolStatusManualPaused: '手动暂停',
+        poolStatusUnavailable: '已启用但不可用',
+        poolStatusDisabled: '已关闭',
+        poolStatusGlobal: '全局开关已关闭',
+        poolSaved: '已保存：{name} 池已启用 {n} 个 · 成员 {total} 个 · 当前可用 {ok} 个',
+        poolSavedUnknown: '已提交；未收到池快照，暂无法确认保存结果',
+        poolNoticeAccepted: '已提交「{action}」请求（{n} 个模型），尚无池快照可确认结果',
+        poolNoticePaused: '暂停请求已提交：池内现有 {n} 个处于暂停或关闭状态（含此前已有的），已启用 {enabled} 个 · 成员 {total} 个 · 当前可用 {ok} 个',
+        poolNoticeResumedAll: '已恢复 {n} 个模型的本地启用；是否真正可用仍以实测为准',
+        poolNoticeResumedSome: '已恢复 {n} 个模型的本地启用；其余 {rest} 个仍未启用',
+        poolNoticeNotResumed: '暂无可确认的恢复：所请求的 {rest} 个模型仍未启用',
+        poolNoticeRetryRecovered: '重试后已有 {n} 个恢复启用（实测通过 {verified} 个 · 失败 {failed} 个 · 已重试 {retried} 个 · 待完成 {pending} 个）；真正可派发仍以当前可用计数为准',
+        poolNoticeRetryNone: '仍未恢复，{rest} 个模型尚不可用：实测通过 {verified} 个 · 失败 {failed} 个 · 已重试 {retried} 个 · 待完成 {pending} 个',
+        poolNoticeRetryPending: '{pending} 个模型尚未实测完成，暂无恢复证据；已重试 {retried} 个，其余 {rest} 个仍未确认可用',
+        poolNoticeAdded: '已确认 {n} 个模型加入当前池（其余 {rest} 个未确认入池）；加入不等于可用，当前可用 {ok} 个，需实测通过后才可派发',
+        poolNoticeAddNone: '未确认任何模型加入（请求 {n} 个）；请检查候选是否仍在池外且可用',
+        poolNoticeRemoved: '已将 {n} 个模型移出当前池；其余 {rest} 个仍保留',
+        poolNoticeRemovedAll: '已将 {n} 个模型移出当前池',
+        poolNoticeNotRemoved: '未移出任何模型：{n} 个仍保留在池中',
+        poolNoticeRemoveRequested: '已提交移出 {n} 个模型的请求；未收到池快照，暂无法确认结果',
+        poolNoticeUnconfirmed: '已提交；返回快照无法确认所请求的变更',
+        poolNoticeDefaultOn: '已请求打开 {n} 个全局开关；实测通过后才显示为可用',
+        poolNoticeDefaultOff: '已请求关闭 {n} 个全局开关；选择器和自动切换都会跳过它们',
+        poolAddTitle: '可加入的候选',
+        poolAddHint: '以下候选不在当前池中且服务端标记为可用；加入后仍需健康检测通过才可派发',
+        poolNoAddable: '没有可加入的候选',
         poolBatchOn: '把筛选出的 {n} 个打开',
         poolBatchOff: '把筛选出的 {n} 个关闭',
+        poolToggleAllOn: '本厂商全部开启（{n}）',
+        poolToggleAllOff: '本厂商全部关闭（{n}）',
+        poolToggling: '正在应用…',
         switchTitle: '功能开关',
         switchSubtitle: '三个能力各自独立开关；关闭只影响本插件的行为，不改宿主的任何设置，也不需要重启。',
         switchFailover: '自动换模型',
@@ -163,15 +788,17 @@ window.__ModuleLoader__.load({
         switchOff: '已关闭',
         poolSearchPlaceholder: '搜索模型或厂商…',
         poolAllProviders: '全部厂商（{n}）',
-        poolStatusUsable: '只看可用',
-        poolStatusSelected: '只看已选',
-        poolStatusUnselected: '只看未选',
+        poolStatusUsable: '只看当前可用',
+        poolStatusSelected: '只看已启用',
+        poolStatusUnselected: '只看未启用（含暂停、关闭）',
         poolStatusAll: '全部状态',
         poolSortTier: '按强弱档位',
         poolSortLatency: '按实测耗时',
         poolSortName: '按名称',
         poolBatchAdd: '把筛选出的 {n} 个加入',
+        poolBatchAddSelected: '加入已选（{n}）',
         poolBatchRemove: '把筛选出的 {n} 个移出',
+        poolBatchRemoveSelected: '移出已选（{n}）',
         poolShowing: '显示 {shown}/{total} 个',
         poolEnforceOn: '强制只用池内模型',
         poolAutoOn: '该池会话强制自动切换',
@@ -180,12 +807,11 @@ window.__ModuleLoader__.load({
         poolFlagTier: '优先同档位',
         poolFlagsHint:
           '「强制自动切换」= 属于这个池的会话由插件选模型；「拦截池外模型」= 请求层发现池外模型时改选池内成员；「优先同档位」= 切换时先在同档位（±1）里找',
-        poolEmpty: '没有候选模型：先点上方「一键检测」',
+        poolEmpty: '这个池还没有成员；可在下方加入可用的候选模型，或先点上方「一键检测」',
         poolNoMatch: '没有符合筛选条件的模型',
         poolShowMore: '再看 {rest} 个',
-        poolSaved: '已保存：{name} 池 {n} 个模型',
         poolBadName: '池名可用中文、字母、数字、点、下划线或短横线，长度 1–32',
-        poolCreated: '已切到新池 {name}，下面勾选即保存',
+        poolCreated: '已新建并切到模型池 {name}；可在下方筛选并加入模型',
         bridgeTitle: '侧桥',
         bridgeSubtitle:
           '模型健康里通过检测的模型直接就是这个 OpenAI 兼容接口的候选池，不另存名单；主池整体限流或凭证失效时由它兜底',
@@ -333,22 +959,91 @@ window.__ModuleLoader__.load({
         petDeepFail: 'Deep test failed within 24h',
         poolTitle: 'Model pools',
         poolSubtitle:
-          'The default pool is every available model, all switched on, each can be turned off. Extra pools narrow what automatic switching may use.',
-        poolCount: 'Enabled {n} · available now {ok} · candidates {total} (usable {usable})',
-        poolTabHint: '{name}: {n} enabled',
+          'The default pool is every model, all switched on, each can be turned off. Extra pools narrow what automatic switching may use and keep their members listed.',
+        poolCount: 'Enabled {n} · available now {ok} · paused {paused} · members {total}',
+        poolTabHint: '{name}: {n} enabled · {total} members · {ok} available now',
         poolNewPlaceholder: 'New pool name',
         poolCreate: 'Create',
         poolAllModels: 'All available models',
         poolDelete: 'Delete',
         poolDeleteHint: 'Delete the current pool “{name}”',
         poolDeleteReserved: '“All available models” is the default pool and cannot be deleted',
-        poolDeleteConfirm: 'Delete the pool “{name}”? Its selection is removed and session bindings are released.',
+        poolDeleteConfirm: 'Delete the pool “{name}”? Its member list and settings are removed and session bindings are released.',
         poolDeleted: 'Pool “{name}” deleted',
         poolDefaultHint:
-          'The default pool is every available model, all switched on. Turn a row off to keep that model out of the picker and out of automatic switching. Create a pool to narrow automatic switching.',
+          'The default pool is every model, all switched on. Turn a row off to keep that model out of the picker and out of automatic switching; switching it back on still requires a passing test before it is available. Create a pool to narrow automatic switching.',
         poolModelOff: 'Off',
+        poolBadgeAvailable: 'Available now (test passed)',
+        poolBadgeCooling: 'Rate limited or cooling down — not dispatchable now',
+        poolBadgeTimeout: 'Last test timed out',
+        poolBadgeUnverified: 'Not tested yet — not dispatchable now',
+        poolBadgeFailed: 'Last test failed',
+        poolBadgeOffline: 'No longer in the provider catalog',
+        poolBadgeDeepFailed: 'Deep probe failed within 24h',
+        poolBadgeProviderMissing: 'Provider not configured',
+        poolBadgeProviderDisabled: 'Provider is switched off',
+        poolBadgeNotAvailable: 'Not available now',
+        poolBadgePausedManual: 'Paused manually (still in the pool)',
+        poolBadgePausedAuto: 'Auto-paused after a failure (still in the pool; retry and pass a live test to use it)',
+        poolBadgePausedUnknown: 'Paused for an unknown reason (still in the pool)',
+        poolBadgeGlobalManual: 'Global switch turned off manually',
+        poolBadgeGlobalAuto: 'Global switch turned off by health checks',
+        poolBadgeGlobalUnknown: 'Global switch is off',
+        poolActionPause: 'Pause',
+        poolActionResume: 'Resume',
+        poolActionRetry: 'Retry',
+        poolActionRemove: 'Remove',
+        poolActionAdd: 'Add',
+        poolActionBlocked: 'Unavailable',
+        poolActionConfirmRemove: 'Confirm removal',
+        poolActionCancel: 'Cancel',
+        poolTitlePause: 'Pause this model (it stays in the pool, nothing is removed)',
+        poolTitleResume: 'Resume this model locally (it stays in the pool)',
+        poolTitleRetry: 'Retry and test (dispatchable only after a pass)',
+        poolTitleRemove: 'Remove from this pool (asks for confirmation)',
+        poolTitleAdd: 'Add to this pool (still needs a passing test to become available)',
+        poolTitleBlocked: 'Cannot act yet: the global switch is off, the model is not in the pool, or the pause reason is unknown',
+        poolTitleDefaultOn: 'Turn the global switch on (shown as available only after a passing test)',
+        poolTitleDefaultOff: 'Turn the global switch off (skipped by the picker and by automatic switching)',
+        poolBatchPause: 'Pause the {n} filtered',
+        poolBatchResume: 'Resume the {n} filtered',
+        poolBatchRetry: 'Retry the {n} filtered',
+        poolRemoveConfirm: 'Remove the {n} models below from this pool? They will no longer belong to it; pausing alone never removes them.',
+        poolRetainedHint: 'Pausing only disables the model locally; it stays in the pool and can be resumed or retried.',
+        poolStatusEnabled: 'Enabled',
+        poolStatusPaused: 'Paused (in pool)',
+        poolStatusAutoPaused: 'Auto-paused',
+        poolStatusManualPaused: 'Manually paused',
+        poolStatusUnavailable: 'Enabled but unavailable',
+        poolStatusDisabled: 'Switched off',
+        poolStatusGlobal: 'Global switch off',
+        poolSaved: 'Saved: pool {name} has {n} enabled · {total} members · {ok} available now',
+        poolSavedUnknown: 'Submitted; no pool snapshot came back, so the save cannot be confirmed yet',
+        poolNoticeAccepted: 'Submitted “{action}” for {n} models; no pool snapshot yet to confirm the result',
+        poolNoticePaused: 'Pause submitted: the pool now lists {n} paused or switched-off models (including earlier ones), {enabled} enabled · {total} members · {ok} available now',
+        poolNoticeResumedAll: 'Locally re-enabled {n} models; real availability still depends on live tests',
+        poolNoticeResumedSome: 'Locally re-enabled {n} models; the other {rest} are still disabled',
+        poolNoticeNotResumed: 'No confirmed recovery: the {rest} requested models are still disabled',
+        poolNoticeRetryRecovered: 'After the retry, {n} recovered locally ({verified} passed tests · {failed} failed · {retried} retried · {pending} pending); the available count alone shows dispatchable models',
+        poolNoticeRetryNone: 'Still not recovered: {rest} models remain unavailable ({verified} passed · {failed} failed · {retried} retried · {pending} pending)',
+        poolNoticeRetryPending: '{pending} models are still being tested, so there is no recovery evidence yet; {retried} retried, {rest} still unconfirmed',
+        poolNoticeAdded: 'Confirmed {n} models added to this pool ({rest} not confirmed); being in the pool does not mean available — {ok} available now, live tests must pass first',
+        poolNoticeAddNone: 'No models were confirmed added ({n} requested); check that the candidates are still outside the pool and usable',
+        poolNoticeRemoved: 'Removed {n} models from this pool; the other {rest} stay',
+        poolNoticeRemovedAll: 'Removed {n} models from this pool',
+        poolNoticeNotRemoved: 'Nothing was removed: {n} models remain in the pool',
+        poolNoticeRemoveRequested: 'Removal of {n} models submitted; no pool snapshot came back, so the result is unconfirmed',
+        poolNoticeUnconfirmed: 'Submitted; the returned snapshot cannot confirm the requested change',
+        poolNoticeDefaultOn: 'Requested turning on {n} global switches; rows show available only after a passing test',
+        poolNoticeDefaultOff: 'Requested turning off {n} global switches; the picker and automatic switching skip them',
+        poolAddTitle: 'Candidates you can add',
+        poolAddHint: 'These candidates are outside the pool and marked usable by the server; a health test must still pass before dispatch',
+        poolNoAddable: 'No candidates to add',
         poolBatchOn: 'Turn the {n} filtered on',
         poolBatchOff: 'Turn the {n} filtered off',
+        poolToggleAllOn: 'Turn all on ({n})',
+        poolToggleAllOff: 'Turn all off ({n})',
+        poolToggling: 'Applying…',
         switchTitle: 'Feature switches',
         switchSubtitle:
           'Each capability can be turned on or off independently. Turning one off only changes this plugin; no host setting is written and no restart is needed.',
@@ -362,15 +1057,17 @@ window.__ModuleLoader__.load({
         switchOff: 'Off',
         poolSearchPlaceholder: 'Search model or provider…',
         poolAllProviders: 'All providers ({n})',
-        poolStatusUsable: 'Usable only',
-        poolStatusSelected: 'Selected only',
-        poolStatusUnselected: 'Not selected',
+        poolStatusUsable: 'Available now',
+        poolStatusSelected: 'Enabled only',
+        poolStatusUnselected: 'Not enabled (paused or off)',
         poolStatusAll: 'Any status',
         poolSortTier: 'Sort by strength',
         poolSortLatency: 'Sort by latency',
         poolSortName: 'Sort by name',
         poolBatchAdd: 'Add the {n} filtered',
+        poolBatchAddSelected: 'Add selected ({n})',
         poolBatchRemove: 'Remove the {n} filtered',
+        poolBatchRemoveSelected: 'Remove selected ({n})',
         poolShowing: 'Showing {shown}/{total}',
         poolEnforceOn: 'pool-only enforced',
         poolAutoOn: 'auto forced for this pool',
@@ -379,12 +1076,11 @@ window.__ModuleLoader__.load({
         poolFlagTier: 'Prefer same tier',
         poolFlagsHint:
           '"Force auto switching" = sessions in this pool are always routed by the plugin; "Block out-of-pool models" = the request layer replaces an out-of-pool model with a pool member; "Prefer same tier" = failover looks inside the same tier (±1) first.',
-        poolEmpty: 'No candidate models yet — run “Test all” above first',
+        poolEmpty: 'This pool has no members yet. Add an eligible candidate below, or run “Test all” above first',
         poolNoMatch: 'No model matches the filters',
         poolShowMore: 'Show {rest} more',
-        poolSaved: 'Saved: {n} models in pool {name}',
         poolBadName: 'Pool name allows letters (any language), digits, dot, underscore or dash, 1–32 chars',
-        poolCreated: 'Switched to pool {name}; ticking below saves immediately',
+        poolCreated: 'Created and switched to pool {name}; filter and add models below',
         bridgeTitle: 'Side bridge',
         bridgeSubtitle:
           'Models that pass a test in Model Health are the candidate pool of this OpenAI-compatible endpoint — no separate list. It takes over when the main pool is throttled or credentials fail',
@@ -683,6 +1379,21 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
 .mh-switch-chip:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .mh-switch-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .mh-switch-chip[data-tone='warn'] { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-primary); }
+/* 模型池：保留成员行 + 显式暂停/恢复/重试/移出确认，不把「已选」当「可用」。 */
+.mh-pool-row { align-items:flex-start; flex-wrap:wrap; }
+.mh-pool-detail { font-size:11px; line-height:1.5; color: var(--dsw-alias-label-tertiary); margin-top:2px; overflow-wrap:anywhere; }
+.mh-pool-actions { display:inline-flex; align-items:center; gap:8px; flex:none; margin-left:auto; }
+.mh-pool-actions .mh-btn { flex:none; }
+.mh-pool-confirm { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:10px 14px;
+  border-top:1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-layer-2); }
+.mh-pool-confirm-text { flex:1 1 220px; min-width:0; font-size:11px; line-height:1.5; color: var(--dsw-alias-state-warn-primary, #d88600); }
+.mh-pool-add { padding:10px 14px 0; border-top:1px solid var(--dsw-alias-border-l1); }
+.mh-pool-add-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.mh-pool-add-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.mh-check { width:15px; height:15px; flex:none; cursor:pointer; accent-color: var(--dsw-static-deepseek-500, var(--dsw-alias-brand-primary)); }
+.mh-pool-add-title { font-size:12px; font-weight:600; color: var(--dsw-alias-label-primary); }
+.mh-pool-add-note { font-size:11px; line-height:1.5; color: var(--dsw-alias-label-tertiary); padding:4px 0 6px; }
+.mh-pool-add .mh-row { padding:8px 0; border-top:1px solid var(--dsw-alias-border-l1); }
 `
 
     async function request(path, init) {
@@ -812,12 +1523,53 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         }
       }
 
+      // 乐观更新：点下开关立刻翻转本地状态，再用服务端快照校正；失败则重新拉取真实状态。
+      const applyEnabledLocal = (providerId, ids, enabled) => {
+        const wanted = new Set(ids)
+        setSnapshot((prev) => {
+          if (!prev || !Array.isArray(prev.providers)) return prev
+          return {
+            ...prev,
+            providers: prev.providers.map((provider) => provider.id !== providerId
+              ? provider
+              : {
+                  ...provider,
+                  models: provider.models.map((model) => wanted.has(model.id) ? { ...model, enabled, pending: true } : model),
+                }),
+          }
+        })
+      }
+
       const toggle = async (providerId, modelId, enabled) => {
+        applyEnabledLocal(providerId, [modelId], enabled)
         try {
           const next = await request('/toggle', { method: 'POST', body: JSON.stringify({ providerId, modelId, enabled }) })
           setSnapshot(next)
+          setError('')
         } catch (failure) {
           setError(String(failure.message ?? failure))
+          await load()
+        }
+      }
+
+      const toggleProvider = async (providerId, enabled) => {
+        const provider = (snapshot?.providers ?? []).find((item) => item.id === providerId)
+        if (!provider) return
+        const ids = provider.models
+          .filter((model) => model.configured !== false && Boolean(model.enabled) !== enabled)
+          .map((model) => model.id)
+        if (ids.length === 0) return
+        applyEnabledLocal(providerId, ids, enabled)
+        setNotice(t('poolToggling'))
+        try {
+          const keys = ids.map((id) => providerId + '/' + id)
+          await request('/toggle', { method: 'POST', body: JSON.stringify({ keys, enabled }) })
+          await load()
+          setNotice(t(enabled ? 'poolNoticeDefaultOn' : 'poolNoticeDefaultOff', { n: ids.length }))
+          setError('')
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+          await load()
         }
       }
 
@@ -950,6 +1702,24 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
               h(
                 'div',
                 { className: 'mh-actions' },
+                h(
+                  'button',
+                  {
+                    className: 'mh-btn mh-btn-sm',
+                    disabled: running || pulling === provider.id || !provider.models.some((model) => model.configured !== false && !model.enabled),
+                    onClick: () => toggleProvider(provider.id, true),
+                  },
+                  t('poolToggleAllOn', { n: provider.models.filter((model) => model.configured !== false && !model.enabled).length }),
+                ),
+                h(
+                  'button',
+                  {
+                    className: 'mh-btn mh-btn-sm',
+                    disabled: running || pulling === provider.id || !provider.models.some((model) => model.configured !== false && model.enabled),
+                    onClick: () => toggleProvider(provider.id, false),
+                  },
+                  t('poolToggleAllOff', { n: provider.models.filter((model) => model.configured !== false && model.enabled).length }),
+                ),
                 provider.configurable
                   ? h(
                       'button',
@@ -989,7 +1759,8 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
                     className: 'mh-switch',
                     role: 'switch',
                     'aria-checked': model.enabled ? 'true' : 'false',
-                    title: model.enabled ? t('enabled') : t('disabled'),
+                    disabled: model.pending === true,
+                    title: model.pending === true ? t('poolToggling') : model.enabled ? t('enabled') : t('disabled'),
                     onClick: () => toggle(provider.id, model.id, !model.enabled),
                   },
                   h('span', { className: 'mh-knob' }),
@@ -1103,10 +1874,15 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
       const [notice, setNotice] = useState('')
       const [query, setQuery] = useState('')
       const [provider, setProvider] = useState('')
-      const [status, setStatus] = useState('usable')
+      // 默认显示全部成员，否则暂停/关闭/全局不可用的行会被藏起来，看起来像被移出了。
+      const [status, setStatus] = useState('all')
       const [sortBy, setSortBy] = useState('tier')
       const [newName, setNewName] = useState('')
       const [limit, setLimit] = useState(200)
+      const [confirmRemove, setConfirmRemove] = useState(null)
+      const [addSelected, setAddSelected] = useState([])
+      const [removeSelected, setRemoveSelected] = useState([])
+      const loadSeq = useRef(0)
 
       const loadList = useCallback(async () => {
         try {
@@ -1118,10 +1894,15 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
       }, [])
 
       const load = useCallback(async (name) => {
+        const seq = ++loadSeq.current
         try {
-          setData(await request('/pools?name=' + encodeURIComponent(name)))
+          const out = await request('/pools?name=' + encodeURIComponent(name))
+          if (seq !== loadSeq.current) return
+          const snap = snapshotOf(out)
+          if (snap) setData(snap)
           setError('')
         } catch (failure) {
+          if (seq !== loadSeq.current) return
           setError(String(failure.message ?? failure))
         }
       }, [])
@@ -1134,6 +1915,9 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         load(poolName)
       }, [poolName, load])
 
+      const isDefaultPool = poolName === 'session' || Boolean(data?.default)
+
+      // 仅池设置（autoMode / enforce / tierLock）仍用旧 flags 写法；成员操作不再走 models/remove 覆写。
       const save = async (payload) => {
         setBusy(true)
         setNotice('')
@@ -1142,33 +1926,9 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
             method: 'POST',
             body: JSON.stringify({ name: poolName, ...payload }),
           })
-          if (out && Array.isArray(out.candidates)) {
-            setData(out)
-            setNotice(t('poolSaved', { n: (out.selected ?? []).length, name: poolName }))
-          } else {
-            setNotice(t('poolSaved', { n: (payload.models ?? []).length, name: poolName }))
-            await load(poolName)
-          }
-          setError('')
-          loadList()
-        } catch (failure) {
-          setError(String(failure.message ?? failure))
-        } finally {
-          setBusy(false)
-        }
-      }
-
-      // 默认池的「开关」不是池成员，而是模型自己的启用状态（和厂商清单里那个开关同一个动作）。
-      const setEnabled = async (keys, enabled, message) => {
-        if (!Array.isArray(keys) || keys.length === 0) return
-        setBusy(true)
-        setNotice('')
-        try {
-          await request('/toggle', {
-            method: 'POST',
-            body: JSON.stringify({ keys, enabled }),
-          })
-          setNotice(message ?? '')
+          const snap = snapshotOf(out)
+          if (snap) setData(snap)
+          setNotice(describeOutcome(out, { action: 'flag', name: poolName, requested: [], t, defaultPool: isDefaultPool }))
           setError('')
           await load(poolName)
           loadList()
@@ -1178,55 +1938,81 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
           setBusy(false)
         }
       }
+      const setFlag = (key, value) => save({ [key]: value })
 
-      const selected = new Set(data?.selected ?? [])
-      const candidates = data?.candidates ?? []
-      const usableCount = candidates.filter((item) => item.usable !== false).length
-      const providers = Array.from(new Set(candidates.map((item) => item.provider))).sort()
-
-      const q = query.trim().toLowerCase()
-      const filtered = candidates.filter((item) => {
-        if (q) {
-          const hay = (item.model + ' ' + item.provider).toLowerCase()
-          if (!hay.includes(q)) return false
+      // 默认池的开关只切换模型自己的启用状态，和厂商清单里的开关是同一个动作；绝不发命名池的移除。
+      const setEnabled = async (keys, enabled, message) => {
+        const payload = buildTogglePayload(keys, enabled)
+        if (!payload) return
+        setBusy(true)
+        setNotice('')
+        try {
+          const out = await request('/toggle', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          })
+          // 服务端在响应里带回权威快照（rows/counts）：立即上屏，不用等下一次拉取。
+          const snap = snapshotOf(out)
+          if (snap) setData(snap)
+          setNotice(message ?? t(payload.enabled ? 'poolNoticeDefaultOn' : 'poolNoticeDefaultOff', { n: payload.keys.length }))
+          setError('')
+          if (!snap) await load(poolName)
+          loadList()
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        } finally {
+          setBusy(false)
         }
-        if (provider && item.provider !== provider) return false
-        if (status === 'usable' && item.usable === false) return false
-        if (status === 'selected' && !selected.has(item.key)) return false
-        if (status === 'unselected' && selected.has(item.key)) return false
-        return true
-      })
-      const sorted = filtered.slice().sort((a, b) => {
-        if (sortBy === 'latency') return (a.latencyMs || 1e9) - (b.latencyMs || 1e9)
-        if (sortBy === 'name') return String(a.model).localeCompare(String(b.model))
-        // 默认按强弱档位：先档位，再同档位内的实测耗时
-        return (b.rank || 0) - (a.rank || 0) || (a.latencyMs || 1e9) - (b.latencyMs || 1e9)
-      })
-      const shown = sorted.slice(0, limit)
-
-      const isDefaultPool = Boolean(data?.default)
-      const toggle = (key) => {
-        if (isDefaultPool) {
-          // 默认池不是「成员名单」，而是「全员 + 每个模型的开关」：
-          // 关掉就是把这个模型从选择器和自动切换里摘出去，和厂商清单里的开关是同一个动作。
-          const row = candidates.find((item) => item.key === key)
-          void setEnabled([key], row ? row.enabled === false : true, t('modelOff', { name: key }))
-          return
-        }
-        const next = selected.has(key)
-          ? (data?.selected ?? []).filter((item) => item !== key)
-          : [...(data?.selected ?? []), key]
-        save({ models: next })
       }
 
-      const batch = (mode) => {
-        const keys = sorted.map((item) => item.key)
-        if (isDefaultPool) {
-          void setEnabled(keys, mode === 'add', t(mode === 'add' ? 'poolBatchOn' : 'poolBatchOff', { n: keys.length }))
+      // 命名池的成员动作只发 {name, action, keys[, why]}；暂停保留成员，恢复/重试/加入都不等于实测可用。
+      const runAction = async (action, keys, options = {}) => {
+        const payload = buildActionPayload(poolName, action, keys, options)
+        if (!payload) return
+        setBusy(true)
+        setNotice('')
+        try {
+          const out = await request('/pools', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          })
+          const snap = snapshotOf(out)
+          if (snap) setData(snap)
+          if (payload.action === 'add') {
+            // 已加入的从勾选里移除，剩余勾选保留，方便继续多次单个/批量加入。
+            setAddSelected((prev) => prev.filter((key) => !payload.keys.includes(key)))
+          }
+          if (payload.action === 'remove') {
+            setRemoveSelected((prev) => prev.filter((key) => !payload.keys.includes(key)))
+          }
+          setNotice(describeOutcome(out, {
+            action: payload.action,
+            name: poolName,
+            requested: payload.keys,
+            t,
+            defaultPool: false,
+          }))
+          setError('')
+          await load(poolName)
+          loadList()
+        } catch (failure) {
+          setError(String(failure.message ?? failure))
+        } finally {
+          setBusy(false)
+          setConfirmRemove(null)
+        }
+      }
+
+      // 真正的移出请求只从这里发出，而且必须已有用户点过「确认移出」留下的待确认项。
+      const confirmRemoval = async () => {
+        if (busy || !confirmRemove) return
+        const keys = Array.isArray(confirmRemove.keys) ? confirmRemove.keys : []
+        const why = typeof confirmRemove.why === 'string' && confirmRemove.why !== '' ? confirmRemove.why : 'user'
+        if (keys.length === 0) {
+          setConfirmRemove(null)
           return
         }
-        if (mode === 'add') save({ add: keys })
-        else save({ remove: keys, why: 'batch' })
+        await runAction('remove', keys, { why })
       }
 
       const createPool = async () => {
@@ -1237,10 +2023,12 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         }
         // 立即落盘：只在本地切 tab 的话，空池没有保存入口，重启就消失。
         setBusy(true)
+        setConfirmRemove(null)
         try {
           await request('/pools', { method: 'POST', body: JSON.stringify({ name }) })
           setNewName('')
           setPoolName(name)
+          setData(null)
           setNotice(t('poolCreated', { name }))
           setError('')
           await loadList()
@@ -1259,13 +2047,17 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         const ask = typeof window !== 'undefined' ? window.confirm : undefined
         if (typeof ask === 'function' && !ask(t('poolDeleteConfirm', { name: poolName }))) return
         setBusy(true)
+        setConfirmRemove(null)
         try {
           await request('/pools', { method: 'POST', body: JSON.stringify({ name: poolName, delete: true }) })
           const gone = poolName
+          setData(null)
           setPoolName('session')
+          setLimit(200)
           setNotice(t('poolDeleted', { name: gone }))
           setError('')
           await loadList()
+          await load('session')
         } catch (failure) {
           setError(String(failure.message ?? failure))
         } finally {
@@ -1273,7 +2065,87 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         }
       }
 
-      const setFlag = (key, value) => save({ [key]: value })
+      const rows = normalizeRows(data, { defaultPool: isDefaultPool })
+      const counts = poolCounts(data, { defaultPool: isDefaultPool })
+      const providers = Array.from(new Set(rows.map((row) => String(row.providerId)).filter(Boolean))).sort()
+      const filtered = filterRows(rows, { query, provider, status, sortBy, defaultPool: isDefaultPool })
+      const shown = filtered.slice(0, limit)
+      const onPlan = planBatch(filtered, 'on', { defaultPool: true })
+      const offPlan = planBatch(filtered, 'off', { defaultPool: true })
+      const pausePlan = planBatch(filtered, 'pause', { defaultPool: false })
+      const resumePlan = planBatch(filtered, 'resume', { defaultPool: false })
+      const retryPlan = planBatch(filtered, 'retry', { defaultPool: false })
+      const removePlan = planBatch(filtered, 'remove', { defaultPool: false })
+      // 旧的 selected-only 配置没有完整候选清单；没有显式 candidates 就不显示加入区。
+      const hasCandidateList = !isDefaultPool && Boolean(data && typeof data === 'object' && Array.isArray(data.candidates))
+      const addables = hasCandidateList ? addableRows(data) : []
+      const addablesView = hasCandidateList
+        ? filterRows(addables, { query, provider, status: 'all', sortBy })
+        : []
+      const addPlan = planBatch(addablesView, 'add', { defaultPool: false })
+      // 自行勾选多个可用候选，一次批量加入（勾选只保留仍在可加入列表里的 key）。
+      const addableKeySet = new Set(addables.map((row) => row.key))
+      const selectedAddKeys = addSelected.filter((key) => addableKeySet.has(key))
+      const toggleAddSelect = (key) => {
+        setAddSelected((prev) => (prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]))
+      }
+      // 自行勾选多个池内成员，一次批量移出（先确认再执行）。
+      const removableKeySet = new Set(
+        rows.filter((row) => canRemoveRow(row, { defaultPool: isDefaultPool })).map((row) => row.key),
+      )
+      const selectedRemoveKeys = removeSelected.filter((key) => removableKeySet.has(key))
+      const toggleRemoveSelect = (key) => {
+        setRemoveSelected((prev) => (prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]))
+      }
+
+      const openRemove = (keys, why) => {
+        if (busy || !Array.isArray(keys) || keys.length === 0) return
+        setNotice('')
+        setConfirmRemove({ keys: keys.slice(), why })
+      }
+
+      const batchButton = (key, label, onClick, disabled, title) =>
+        h(
+          'button',
+          { key, type: 'button', className: 'mh-btn', disabled: busy || disabled, title, onClick },
+          label,
+        )
+
+      const badgeFor = (row) => {
+        const view = classifyRow(row, { defaultPool: isDefaultPool })
+        const tone = view.tone === 'ok' ? 'mh-ok' : view.tone === 'bad' ? 'mh-bad' : 'mh-warn'
+        return h(
+          'span',
+          { className: 'mh-badge ' + tone, title: view.detail ? t(view.badgeKey) + ' · ' + view.detail : t(view.badgeKey) },
+          t(view.badgeKey),
+        )
+      }
+
+      const modelInfo = (row, view) =>
+        h(
+          'div',
+          { className: 'mh-model' },
+          h('div', { className: 'mh-model-name' }, row.modelId || row.key),
+          h(
+            'div',
+            { className: 'mh-model-id' },
+            row.providerId,
+            row.latencyMs !== null && row.latencyMs !== undefined ? ` · ${row.latencyMs}ms` : '',
+            row.tier && row.tier !== 'unknown' ? ` · ${row.tier}` : '',
+          ),
+          view.detail ? h('div', { className: 'mh-pool-detail' }, view.detail) : null,
+        )
+
+      const actionLabel = (action) =>
+        action === 'pause'
+          ? t('poolActionPause')
+          : action === 'resume'
+            ? t('poolActionResume')
+            : action === 'retry'
+              ? t('poolActionRetry')
+              : action === 'add'
+                ? t('poolActionAdd')
+                : ''
 
       return h(
         'div',
@@ -1290,10 +2162,10 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
               'div',
               { className: 'mh-pmeta' },
               t('poolCount', {
-                n: (data?.selected ?? []).length,
-                ok: (data?.available ?? []).length,
-                total: candidates.length,
-                usable: usableCount,
+                n: dash(counts.enabledCount),
+                ok: dash(counts.availableCount),
+                paused: dash(counts.disabledCount),
+                total: dash(counts.memberCount),
               }),
             ),
           ),
@@ -1305,32 +2177,46 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
           (poolList.length > 0 ? poolList : [{ name: 'session', count: 0, default: true }])
             .slice()
             .sort((a, b) => (b.default ? 1 : 0) - (a.default ? 1 : 0))
-            .map((item) =>
-              h(
+            .map((item) => {
+              const summary = summaryCounts(item)
+              return h(
                 'button',
                 {
                   type: 'button',
                   key: 'pool:' + item.name,
                   className: 'mh-pool-tab',
                   'aria-pressed': item.name === poolName ? 'true' : 'false',
-                  title: t('poolTabHint', { name: item.name, n: item.count ?? 0 }),
+                  disabled: busy,
+                  title: t('poolTabHint', {
+                    name: item.name,
+                    n: dash(summary.enabledCount),
+                    total: dash(summary.memberCount),
+                    ok: dash(summary.availableCount),
+                  }),
                   onClick: () => {
+                    if (busy || item.name === poolName) return
                     setPoolName(item.name)
+                    setData(null)
                     setLimit(200)
+                    setProvider('')
                     setNotice('')
+                    setError('')
+                    setConfirmRemove(null)
+                    setAddSelected([])
+                    setRemoveSelected([])
                   },
                 },
                 item.default ? t('poolAllModels') : item.name,
-                h('span', { className: 'mh-pool-tab-count' }, String(item.count ?? 0)),
-              ),
-            ),
+                h('span', { className: 'mh-pool-tab-count' }, String(summary.display)),
+              )
+            }),
           h('input', {
             className: 'mh-input mh-pool-new',
             placeholder: t('poolNewPlaceholder'),
             value: newName,
             onChange: (event) => setNewName(event.target.value),
             onKeyDown: (event) => {
-              if (event.key === 'Enter') createPool()
+              if (event.key === 'Enter' && !busy) createPool()
             },
           }),
           h(
@@ -1351,7 +2237,10 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
           ),
         ),
         h('div', { className: 'mh-pmeta', style: { padding: '0 14px 10px' } }, t('poolDefaultHint')),
-        // 搜索 / 厂商 / 状态 / 排序
+        isDefaultPool
+          ? null
+          : h('div', { className: 'mh-pmeta', style: { padding: '0 14px 10px' } }, t('poolRetainedHint')),
+        // 搜索 / 厂商 / 状态 / 排序 / 批量动作
         h(
           'div',
           { className: 'mh-pool-filters' },
@@ -1369,7 +2258,10 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
             {
               className: 'mh-input mh-pool-select',
               value: provider,
-              onChange: (event) => setProvider(event.target.value),
+              onChange: (event) => {
+                setProvider(event.target.value)
+                setLimit(200)
+              },
             },
             h('option', { value: '' }, t('poolAllProviders', { n: providers.length })),
             providers.map((item) => h('option', { value: item, key: 'p:' + item }, item)),
@@ -1379,39 +2271,109 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
             {
               className: 'mh-input mh-pool-select',
               value: status,
-              onChange: (event) => setStatus(event.target.value),
+              onChange: (event) => {
+                setStatus(event.target.value)
+                setLimit(200)
+              },
             },
-            h('option', { value: 'usable' }, t('poolStatusUsable')),
-            h('option', { value: 'selected' }, t('poolStatusSelected')),
-            h('option', { value: 'unselected' }, t('poolStatusUnselected')),
             h('option', { value: 'all' }, t('poolStatusAll')),
+            h('option', { value: 'usable' }, t('poolStatusUsable')),
+            h('option', { value: 'enabled' }, t('poolStatusEnabled')),
+            h('option', { value: 'unselected' }, t('poolStatusUnselected')),
+            h('option', { value: 'paused' }, t('poolStatusPaused')),
+            h('option', { value: 'auto' }, t('poolStatusAutoPaused')),
+            h('option', { value: 'manual' }, t('poolStatusManualPaused')),
+            h('option', { value: 'unavailable' }, t('poolStatusUnavailable')),
+            h('option', { value: 'global' }, t('poolStatusGlobal')),
           ),
           h(
             'select',
             {
               className: 'mh-input mh-pool-select',
               value: sortBy,
-              onChange: (event) => setSortBy(event.target.value),
+              onChange: (event) => {
+                setSortBy(event.target.value)
+                setLimit(200)
+              },
             },
             h('option', { value: 'tier' }, t('poolSortTier')),
             h('option', { value: 'latency' }, t('poolSortLatency')),
             h('option', { value: 'name' }, t('poolSortName')),
           ),
-          h(
-            'button',
-            { type: 'button', className: 'mh-btn', disabled: busy || sorted.length === 0, onClick: () => batch('add') },
-            isDefaultPool ? t('poolBatchOn', { n: sorted.length }) : t('poolBatchAdd', { n: sorted.length }),
-          ),
-          h(
-            'button',
-            { type: 'button', className: 'mh-btn', disabled: busy || sorted.length === 0, onClick: () => batch('remove') },
-            isDefaultPool ? t('poolBatchOff', { n: sorted.length }) : t('poolBatchRemove', { n: sorted.length }),
-          ),
+          isDefaultPool
+            ? batchButton(
+                'batch-on',
+                t('poolBatchOn', { n: onPlan.count }),
+                () => {
+                  if (onPlan.count > 0) void setEnabled(onPlan.keys, onPlan.enabled, t('poolNoticeDefaultOn', { n: onPlan.count }))
+                },
+                onPlan.count === 0,
+                t('poolTitleDefaultOn'),
+              )
+            : batchButton(
+                'batch-pause',
+                t('poolBatchPause', { n: pausePlan.count }),
+                () => {
+                  if (pausePlan.count > 0) void runAction('pause', pausePlan.keys)
+                },
+                pausePlan.count === 0,
+                t('poolTitlePause'),
+              ),
+          isDefaultPool
+            ? batchButton(
+                'batch-off',
+                t('poolBatchOff', { n: offPlan.count }),
+                () => {
+                  if (offPlan.count > 0) void setEnabled(offPlan.keys, offPlan.enabled, t('poolNoticeDefaultOff', { n: offPlan.count }))
+                },
+                offPlan.count === 0,
+                t('poolTitleDefaultOff'),
+              )
+            : batchButton(
+                'batch-resume',
+                t('poolBatchResume', { n: resumePlan.count }),
+                () => {
+                  if (resumePlan.count > 0) void runAction('resume', resumePlan.keys)
+                },
+                resumePlan.count === 0,
+                t('poolTitleResume'),
+              ),
+          isDefaultPool
+            ? null
+            : batchButton(
+                'batch-retry',
+                t('poolBatchRetry', { n: retryPlan.count }),
+                () => {
+                  if (retryPlan.count > 0) void runAction('retry', retryPlan.keys)
+                },
+                retryPlan.count === 0,
+                t('poolTitleRetry'),
+              ),
+          isDefaultPool
+            ? null
+            : batchButton(
+                'batch-remove-selected',
+                t('poolBatchRemoveSelected', { n: selectedRemoveKeys.length }),
+                () => {
+                  if (selectedRemoveKeys.length > 0) openRemove(selectedRemoveKeys, 'selected')
+                },
+                selectedRemoveKeys.length === 0,
+                t('poolActionRemove'),
+              ),
+          isDefaultPool
+            ? null
+            : batchButton(
+                'batch-remove',
+                t('poolBatchRemove', { n: removePlan.count }),
+                () => openRemove(removePlan.keys, 'batch'),
+                removePlan.count === 0,
+                t('poolTitleRemove'),
+              ),
         ),
         h(
           'div',
           { className: 'mh-pmeta mh-pool-count' },
-          t('poolShowing', { shown: shown.length, total: sorted.length }),
+          t('poolShowing', { shown: shown.length, total: filtered.length }),
           data?.enforce ? ` · ${t('poolEnforceOn')}` : '',
           data?.autoMode ? ` · ${t('poolAutoOn')}` : '',
         ),
@@ -1473,72 +2435,230 @@ pre.mh-code { margin:6px 0 0; white-space:pre-wrap; word-break:break-all; resize
         ),
         h('div', { className: 'mh-pmeta mh-pool-count' }, t('poolFlagsHint')),
         error ? h('div', { className: 'mh-pmeta mh-error', style: { padding: '0 14px 10px' } }, error) : null,
-        notice ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 10px' } }, notice) : null,
-        candidates.length === 0
+        notice ? h('div', { className: 'mh-pmeta', role: 'status', style: { padding: '0 14px 10px' } }, notice) : null,
+        confirmRemove && Array.isArray(confirmRemove.keys) && confirmRemove.keys.length > 0
+          ? h(
+              'div',
+              { className: 'mh-pool-confirm', role: 'alertdialog' },
+              h(
+                'div',
+                { className: 'mh-pool-confirm-text' },
+                h('div', null, t('poolRemoveConfirm', { n: confirmRemove.keys.length })),
+                h('div', { className: 'mh-pool-detail' }, confirmRemove.keys.join(' · ')),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'mh-btn mh-btn-sm',
+                  disabled: busy,
+                  onClick: () => {
+                    if (!busy) setConfirmRemove(null)
+                  },
+                },
+                t('poolActionCancel'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'mh-btn mh-btn-sm',
+                  disabled: busy,
+                  onClick: () => void confirmRemoval(),
+                },
+                t('poolActionConfirmRemove'),
+              ),
+            )
+          : null,
+        rows.length === 0
           ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 12px' } }, t('poolEmpty'))
           : shown.length === 0
             ? h('div', { className: 'mh-pmeta', style: { padding: '0 14px 12px' } }, t('poolNoMatch'))
             : h(
                 'div',
                 { className: 'mh-pet-rows' },
-                shown.map((candidate) =>
-                  h(
+                shown.map((row) => {
+                  const view = classifyRow(row, { defaultPool: isDefaultPool })
+                  const op = rowOperation(row, { defaultPool: isDefaultPool })
+                  const removable = canRemoveRow(row, { defaultPool: isDefaultPool })
+                  const verb = !isDefaultPool && op.kind === 'member' ? actionLabel(op.action) : ''
+                  return h(
                     'div',
-                    { className: 'mh-row', key: candidate.key },
-                    h(
-                      'div',
-                      { className: 'mh-model' },
-                      h('div', { className: 'mh-model-name' }, candidate.model),
-                      h(
-                        'div',
-                        { className: 'mh-model-id' },
-                        candidate.provider,
-                        candidate.latencyMs ? ` · ${candidate.latencyMs}ms` : '',
-                        candidate.tier && candidate.tier !== 'unknown' ? ` · ${candidate.tier}` : '',
-                      ),
-                    ),
+                    { className: 'mh-row mh-pool-row', key: row.key },
+                    isDefaultPool
+                      ? null
+                      : h('input', {
+                          type: 'checkbox',
+                          className: 'mh-check',
+                          checked: selectedRemoveKeys.includes(row.key),
+                          disabled: busy || !removable,
+                          'aria-label': row.key,
+                          title: t('poolActionRemove'),
+                          onChange: () => toggleRemoveSelect(row.key),
+                        }),
+                    modelInfo(row, view),
+                    badgeFor(row),
                     h(
                       'span',
-                      { className: 'mh-badge ' + (isDefaultPool && candidate.enabled === false ? 'mh-warn' : candidate.usable === false ? 'mh-warn' : 'mh-ok') },
-                      isDefaultPool && candidate.enabled === false
-                        ? t('poolModelOff')
-                        : candidate.usable === false
-                          ? t(candidate.reason === 'offline' ? 'petOffline' : 'petDeepFail')
-                          : t('stateOk'),
+                      { className: 'mh-pool-actions' },
+                      verb
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'mh-btn mh-btn-sm',
+                              disabled: busy,
+                              title: t(op.titleKey),
+                              onClick: () => {
+                                if (!busy) void runAction(op.action, [row.key])
+                              },
+                            },
+                            verb,
+                          )
+                        : null,
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'mh-switch',
+                          role: 'switch',
+                          'aria-checked': row.enabled ? 'true' : 'false',
+                          'aria-label': (row.modelId || row.key) + ' · ' + t(op.titleKey),
+                          disabled: busy || op.action === null,
+                          title: t(op.titleKey),
+                          onClick: () => {
+                            if (busy || op.action === null) return
+                            if (isDefaultPool) {
+                              if (op.kind === 'toggle') {
+                                void setEnabled(
+                                  [row.key],
+                                  op.enabled,
+                                  t(op.enabled ? 'poolNoticeDefaultOn' : 'poolNoticeDefaultOff', { n: 1 }),
+                                )
+                              }
+                              return
+                            }
+                            if (op.kind === 'member') void runAction(op.action, [row.key])
+                          },
+                        },
+                        h('span', { className: 'mh-knob' }),
+                      ),
+                      removable
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'mh-btn mh-btn-sm',
+                              disabled: busy,
+                              title: t('poolTitleRemove'),
+                              onClick: () => {
+                                if (!busy) openRemove([row.key], 'user')
+                              },
+                            },
+                            t('poolActionRemove'),
+                          )
+                        : null,
                     ),
-                    h(
-                      'button',
-                      {
-                        className: 'mh-switch',
-                        role: 'switch',
-                        'aria-checked': selected.has(candidate.key) ? 'true' : 'false',
-                        disabled: busy,
-                        title: selected.has(candidate.key) ? t('petOn') : t('petOff'),
-                        onClick: () => toggle(candidate.key),
-                      },
-                      h('span', { className: 'mh-knob' }),
-                    ),
-                  ),
-                ),
-                sorted.length > shown.length
+                  )
+                }),
+                filtered.length > shown.length
                   ? h(
                       'div',
                       { className: 'mh-pool-more' },
                       h(
                         'button',
-                        { type: 'button', className: 'mh-btn', onClick: () => setLimit(limit + 300) },
-                        t('poolShowMore', { rest: sorted.length - shown.length }),
+                        { type: 'button', className: 'mh-btn', disabled: busy, onClick: () => setLimit(limit + 300) },
+                        t('poolShowMore', { rest: filtered.length - shown.length }),
                       ),
                     )
                   : null,
               ),
+        hasCandidateList
+          ? h(
+              'div',
+              { className: 'mh-pool-add' },
+              h(
+                'div',
+                { className: 'mh-pool-add-head' },
+                h('div', { className: 'mh-pool-add-title' }, t('poolAddTitle')),
+                h(
+                  'div',
+                  { className: 'mh-pool-add-actions' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'mh-btn mh-btn-sm',
+                      disabled: busy || selectedAddKeys.length === 0,
+                      title: t('poolTitleAdd'),
+                      onClick: () => {
+                        if (!busy && selectedAddKeys.length > 0) void runAction('add', selectedAddKeys)
+                      },
+                    },
+                    t('poolBatchAddSelected', { n: selectedAddKeys.length }),
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'mh-btn mh-btn-sm',
+                      disabled: busy || addPlan.count === 0,
+                      title: t('poolTitleAdd'),
+                      onClick: () => {
+                        if (!busy && addPlan.count > 0) void runAction('add', addPlan.keys)
+                      },
+                    },
+                    t('poolBatchAdd', { n: addPlan.count }),
+                  ),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'mh-pool-add-note' },
+                addables.length === 0 ? t('poolNoAddable') : addablesView.length === 0 ? t('poolNoMatch') : t('poolAddHint'),
+              ),
+              addablesView.length > 0
+                ? h(
+                    'div',
+                    { className: 'mh-pet-rows' },
+                    addablesView.map((row) => {
+                      const view = classifyRow(row, { defaultPool: false })
+                      return h(
+                        'div',
+                        { className: 'mh-row', key: 'add:' + row.key },
+                        h('input', {
+                          type: 'checkbox',
+                          className: 'mh-check',
+                          checked: selectedAddKeys.includes(row.key),
+                          disabled: busy,
+                          'aria-label': row.key,
+                          title: t('poolActionAdd'),
+                          onChange: () => toggleAddSelect(row.key),
+                        }),
+                        modelInfo(row, view),
+                        badgeFor(row),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'mh-btn mh-btn-sm',
+                            disabled: busy,
+                            title: t('poolTitleAdd'),
+                            onClick: () => {
+                              if (!busy) void runAction('add', [row.key])
+                            },
+                          },
+                          t('poolActionAdd'),
+                        ),
+                      )
+                    }),
+                  )
+                : null,
+            )
+          : null,
       )
     }
 
-    // [@ 2026-12-08T06:10:00+08:00 | 侧桥改为独立端口本地转发,Key/局域网 | 项目 | client.js#L1081 | 关联:lib/forwarder.js,index.js#bridge/config]
-    // 「本地转发（OpenAI 兼容）」：不再是「后台有个桥」，而是一个可配置的独立监听端口——
-    // 监听地址/端口、Base URL、API Key（显示/复制/重新生成）、调用示例、局域网中继（独立端口与 Key）。
-    // 布局对齐用户指定的参考面板；端口 0 表示自动分配，真实端口由后端回报。
     function BridgePanel(props) {
       const t = props.t ?? ((key) => key)
       const [data, setData] = useState(null)

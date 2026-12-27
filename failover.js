@@ -833,7 +833,17 @@ export function createFailover(ctx, deps = {}) {
 
   // 健康判据与 index.js 的 visible() 同源，但不依赖 filterCatalog 开关：
   // failover 必须自己确认「这个模型上次检测是 ok」，否则会把请求送到已知坏模型。
-  function healthy(providerId, modelId) {
+  function healthy(providerId, modelId, options) {
+    // Host adapter may supply the unified availability decision (engine.decide).
+    // Returning a boolean overrides the legacy local check; undefined falls back.
+    if (typeof deps.healthy === 'function') {
+      try {
+        const verdict = deps.healthy(providerId, modelId, options)
+        if (typeof verdict === 'boolean') return verdict
+      } catch {
+        // fall through to the built-in check
+      }
+    }
     const record = currentState()?.providers?.[providerId]
     if (!record) return true // 从未检测过：保留，靠失败再来一次
     // 只按模型判定，不看厂商级熔断：同厂商其它模型失败不代表这个模型不可用。
@@ -969,7 +979,7 @@ export function createFailover(ctx, deps = {}) {
       for (const model of models) {
         const same = provider.id === current.provider && model.id === current.model
         if (same && !includeCurrent) continue
-        if (!healthy(provider.id, model.id)) continue
+        if (!healthy(provider.id, model.id, options)) continue
         // 池限制由调用方按会话判定（options.pool）
         if (pool !== undefined && !pool.has(provider.id + '/' + model.id)) continue
         if (excludeRe.some((re) => re.test(model.id))) continue
