@@ -4,6 +4,40 @@ All notable changes to this project are documented here.
 The format loosely follows [Keep a Changelog](https://keepachangelog.com/), and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.5] — 2026-12-29
+
+P0 reliability patch for real-world parameter incompatibilities, content rejections,
+compaction failures, and switch landing confirmation.
+
+### Added
+
+- **Parameter compatibility** (`lib/param-compat.js`): learns per-route `maxTokensCap`
+  and `dropTemperature` from real upstream errors (`max_tokens 不能超过 N`,
+  `MaxTokens invalid, should be in [1, N]`, `Temperature invalid, only 1 is allowed`)
+  and retries the same model with the corrected request shape without consuming the
+  switch budget. `maxTokens` is written explicitly when the cap is learned so adapter
+  defaults (e.g. 128000) cannot reintroduce the failure.
+- **Distinct failure classes**: `PARAM_INVALID`, `CONTENT_REJECTED`, and
+  `COMPACTION_FAILED`; content rejection no longer cools or switches models, and
+  auto-continue blocks it explicitly instead of burning the continuation budget.
+- **Compaction-failure fallback**: `MODEL_SWITCH_COMPACTION_FAILED` is no longer
+  aliased to `CONTEXT_WINDOW_EXCEEDED`; the failed target is cooled, marked unlanded,
+  and replaced with a candidate that fits the current context window.
+- **Switch landing confirmation**: `switched` and `landed` are separate counters;
+  `landed` increments only when `session/event` reports an `assistant/message` from
+  the pending target. Unlanded switches are counted in `switchFailed` and fed back
+  into candidate cooldown/health state.
+- **Regression coverage**: `test/param-compat.test.mjs` (13 tests) for parameter
+  parsing/application, content blocking, compaction fallback, landed confirmation,
+  target failure feedback, and auto-continue budget behavior.
+
+### Changed
+
+- Auto-continue blocks content-rejected, parameter-invalid, and generic
+  `INVALID_REQUEST` error turns without consuming recoverable budget; per-turn hard
+  limits and user-supersede protection remain unchanged.
+- Stream/prepare retry requests now apply learned parameter overrides as well.
+
 ## [0.3.4-local.1] — 2026-12-28
 
 Local patch for the model pool editor and one availability source of truth.

@@ -18,7 +18,7 @@
 
 ## 版本
 
-- 桌面 / 引擎侧主包版本：**v0.3.4**（`package.json` / `index.js` 的 `PLUGIN_VERSION` 同步为 `0.3.4`）
+- 桌面 / 引擎侧主包版本：**v0.3.5**（`package.json` / `index.js` 的 `PLUGIN_VERSION` 同步为 `0.3.5`）
 - dsh-go 手机适配层版本：**v0.4.0**（独立包，独立版本号，见下）
 - 协议版本：v1（`/api/model-health/v1/manifest` 自描述）
 - 最低 DSH 版本：`>=0.2.0-rc.2 <0.3.0`（见 `package.json` 的 `engines.dsh`）
@@ -37,7 +37,7 @@ dsh-model-health/
 ├── locale/{zh,en}.json
 ├── test/*.mjs               # 120 项离线测试
 ├── tools/sensitive-scan.mjs # 敏感信息扫描
-├── dist/                    # 发布 tarball（含 v0.3.4）
+├── dist/                    # 发布 tarball（含 v0.3.5）
 └── dsh-go/                  # dsh-go 手机原生界面适配层（独立包，独立版本，见下）
     ├── package.json
     ├── cordis.patch.yml
@@ -67,7 +67,7 @@ dsh-model-health/
 ### 方式 B：用官方插件命令安装（包已发布到 npm 后）
 
 ```bat
-resources\runtime\cli\bin\dsh.cmd plugin --profile desktop add "dsh-model-health@0.3.4" -E
+resources\runtime\cli\bin\dsh.cmd plugin --profile desktop add "dsh-model-health@0.3.5" -E
 ```
 
 它会把包写进 profile 并装进 profile 的 `node_modules`。**不要**自己 `cd` 进 profile 跑 `pnpm`/`npm`：
@@ -76,7 +76,7 @@ profile 的依赖由官方包装命令转发，手动装容易与运行时版本
 ### 方式 C：从 release tarball 安装（更快、可离线复用）
 
 ```bash
-dsh plugin --profile <你的profile> add https://github.com/970442024/dsh-model-health/releases/download/v0.3.4/dsh-model-health-0.3.4.tgz
+dsh plugin --profile <你的profile> add https://github.com/970442024/dsh-model-health/releases/download/v0.3.5/dsh-model-health-0.3.5.tgz
 ```
 
 ### 验证安装成功
@@ -105,7 +105,7 @@ dsh plugin --profile web add "$(pwd)"
 
 | 包 | 目录 | 作用 | 当前版本 |
 | --- | --- | --- | --- |
-| `dsh-model-health` | 仓库根目录 | 引擎：探测 / 切换 / 续写 / 桥接，跑在电脑与任何 DSH 引擎里 | v0.3.4 |
+| `dsh-model-health` | 仓库根目录 | 引擎：探测 / 切换 / 续写 / 桥接，跑在电脑与任何 DSH 引擎里 | v0.3.5 |
 | `dsh-go-model-health` | `dsh-go/` | 手机 dsh-go 原生界面：胶囊 + 状态条 + 面板，只读引擎的 HTTP 契约 | v0.4.0 |
 
 两边版本不强制对齐：适配层只依赖引擎的 HTTP 端点（`/api/model-health/*`、
