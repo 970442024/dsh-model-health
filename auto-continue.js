@@ -38,6 +38,11 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseTarget, probeTcp } from './lib/net-probe.js'
 import { contextTokensOfEvents, judgeSwitch, oneLine, textOfContent } from './lib/session-context.js'
+import {
+  CONTENT_REJECTED_TEXT,
+  COMPACTION_FAILED_TEXT,
+  isParamErrorText,
+} from './lib/param-compat.js'
 
 // 网络类故障：断网 / 切网 / DNS 失败 / 连接被重置 / 上游流被掐断。
 // 换模型救不了这种故障，但「等网络回来再继续」能救。用户明确表态：时间最贵，不要怕烧 token。
@@ -110,8 +115,10 @@ const DEFAULTS = {
 // 属于最纯粹的「空转」，必须最先拦掉。
 const INFRA =
   /(inactive context|cannot get required service|sessionProjections)/i
+// 注意：INVALID_REQUEST / 参数错误 / 内容审核 / 压缩失败在 onErrorEnd 里单独分流，
+// 不再混进这个正则 —— 否则「内容审核」会被当成墙类续写，直到把 2 次预算烧光。
 const HARD_WALL =
-  /(FreeUsageLimit|free usage|RATE_LIMIT|QUOTA|ACCOUNT_QUOTA|insufficient[ _-]?balance|余额|额度|unauthori[sz]ed|credential|AUTH|INVALID_REQUEST|CONTEXT_WINDOW|context length|too many tokens|preflight_compress_failed|MODEL_SWITCH_COMPACTION_FAILED|context compaction failed|compaction-basic)/i
+  /(FreeUsageLimit|free usage|RATE_LIMIT|QUOTA|ACCOUNT_QUOTA|insufficient[ _-]?balance|余额|额度|unauthori[sz]ed|credential|AUTH|CONTEXT_WINDOW|context length|too many tokens|preflight_compress_failed)/i
 const RECOVERABLE =
   /(TRANSPORT|UPSTREAM|SERVER|TIMEOUT|EMPTY_RESPONSE|MALFORMED_RESPONSE|INVALID_RESPONSE|stream (ended|closed)|premature|connection reset|socket hang up|bad gateway|service unavailable|timeout|HTTP_5\d\d)/i
 
@@ -176,6 +183,10 @@ export function createAutoContinue(ctx, deps = {}) {
     networkGaveUp: 0, // 反复「恢复→又断」达到上限而停止的次数
     errorContinued: 0, // 因可恢复故障而自动接续的次数
     errorBlocked: 0, // 因额度墙/不可恢复码而放弃接续的次数（放弃是正确行为，但必须可见）
+    contentBlocked: 0, // 内容审核拒绝而被明确阻断续写的次数
+    paramBlocked: 0, // 参数不兼容（max_tokens/temperature）被阻断续写的次数
+    compactionBlocked: 0, // 模型切换压缩失败、按配置阻断续写的次数
+    invalidRequestBlocked: 0, // 其余 INVALID_REQUEST 被阻断续写的次数
     errorWallContinued: 0, // 墙类错误被放行、仍然接续的次数（continueOnHardWall 生效的证据）
     injected: 0, // 实际补发的次数
     capped: 0, // 触到次数上限而放弃的次数
@@ -602,6 +613,23 @@ export function createAutoContinue(ctx, deps = {}) {
       )
       return
     }
+    // 内容审核拒绝：同一段内容继续补发通常只会再次被拒，必须明确阻断，不能当可恢复故障无限续写。
+    if (CONTENT_REJECTED_TEXT.test(text)) {
+      stats.contentBlocked += 1
+      stats.errorBlocked += 1
+      record({ at: Date.now(), sessionId, turn, action: 'error-blocked', reason: 'content-rejected', code, text: text.slice(0, 120) })
+      logger?.warn?.(`[model-health] ${sessionId}: 内容审核拒绝（${code || '未知码'}），不自动续写`)
+      return
+    }
+    // 参数不兼容：failover 会在同一 step 内学习参数并同模型重试；若仍以错误轮结束，
+    // 说明修复预算已用尽或文案没有给出可修复参数，继续补发只会重复同一份非法请求。
+    if (isParamErrorText(text)) {
+      stats.paramBlocked += 1
+      stats.errorBlocked += 1
+      record({ at: Date.now(), sessionId, turn, action: 'error-blocked', reason: 'param-invalid', code, text: text.slice(0, 120) })
+      logger?.warn?.(`[model-health] ${sessionId}: 请求参数不兼容（${code || '未知码'}），不自动续写（由参数兼容重试处理）`)
+      return
+    }
     // 网络类：断网/切换网络/DNS/连接重置/上游流被掐。换模型没用，等网络回来再继续。
     // 这条分支必须排在「墙」和「不可归类」之前：它的文案里常带 timeout / stream，
     // 落到墙判定会被当成额度问题，落到不可归类会被直接放弃。
@@ -609,7 +637,26 @@ export function createAutoContinue(ctx, deps = {}) {
       beginNetworkWait(sessionId, turn, entry.lastUserSeq, entry)
       return
     }
-    // 墙类错误（额度/凭证/请求本身有问题）：默认也接续一次，但受同一个 2 次上限约束。
+    // 模型切换时压缩失败：它不是普通「墙」，而是目标模型装不下当前历史。
+    // failover 会冷却目标并改选更大窗口；这里默认允许接续（让下一轮用新目标），
+    // 但继续受共享的 2 次预算与错误轮硬上限约束，避免无意义循环。
+    const compaction = COMPACTION_FAILED_TEXT.test(text)
+    if (compaction) {
+      if (cfg.continueOnHardWall === false) {
+        stats.compactionBlocked += 1
+        stats.errorBlocked += 1
+        record({ at: Date.now(), sessionId, turn, action: 'error-blocked', reason: 'compaction-failed', code, text: text.slice(0, 120) })
+        logger?.warn?.(
+          `[model-health] ${sessionId}: 模型切换时压缩失败（${code || '未知码'}），不自动续写`,
+        )
+        return
+      }
+      stats.errorWallContinued += 1
+      logger?.warn?.(
+        `[model-health] ${sessionId}: 模型切换时压缩失败（${code || '未知码'}），按「继续优先」接续一次（上下限 ${limit} 次；failover 会改选更大窗口）`,
+      )
+    }
+    // 墙类错误（额度/凭证/上下文超限）：默认也接续一次，但受同一个 2 次上限约束。
     // 为什么不能直接跳过：用户看到的是「已切换模型」却仍然停住 —— 因为切完还是失败，
     // 这一轮以 error 结束，而这里有道墙的判定把「继续」也挡掉了，任务就彻底停在原地。
     const wall = HARD_WALL.test(text)
@@ -627,17 +674,20 @@ export function createAutoContinue(ctx, deps = {}) {
         `[model-health] ${sessionId}: 轮失败（${code || '未知码'}）属额度/权限墙，按「继续优先」仍接续一次（上下限 ${limit} 次）`,
       )
     }
+    // 其余 INVALID_REQUEST：内容审核/参数错误已在上面分流；请求本身无效时续写不会改变请求。
+    if (!compaction && /\bINVALID_REQUEST\b/i.test(text)) {
+      stats.invalidRequestBlocked += 1
+      stats.errorBlocked += 1
+      record({ at: Date.now(), sessionId, turn, action: 'error-blocked', reason: 'invalid-request', code, text: text.slice(0, 120) })
+      logger?.warn?.(`[model-health] ${sessionId}: 请求本身无效（${code || '未知码'}），不自动续写 → ${text.slice(0, 120)}`)
+      return
+    }
     // 放行的墙不再走「不可归类」检查：它的文案本来就不含可恢复关键词，
     // 再判一次会把它从「墙」降级成「认不出来」，等于绕个弯又把任务停掉。
-    if (!wall && !RECOVERABLE.test(text)) {
+    if (!wall && !compaction && !RECOVERABLE.test(text)) {
       stats.errorBlocked += 1
       record({ at: Date.now(), sessionId, turn, action: 'error-blocked', reason: 'unclassified', code, text: text.slice(0, 120) })
       logger?.warn?.(`[model-health] ${sessionId}: 轮失败但无法判定可否恢复，不自动接续 → ${text.slice(0, 120)}`)
-      if (/MODEL_SWITCH_COMPACTION_FAILED|context compaction failed|compaction-basic/i.test(text)) {
-        logger?.warn?.(
-          `[model-health] 提示：${sessionId} 为 MODEL_SWITCH_COMPACTION_FAILED，给备用模型 adapter 配置 contextWindow（参考 DSH 官方 compaction-basic 提示）`,
-        )
-      }
       return
     }
     // [@ 2026-12-13T11:42:00+08:00 | 错误轮硬上限,模型切换不重置 | 修复 | auto-continue.js#L630-L650]

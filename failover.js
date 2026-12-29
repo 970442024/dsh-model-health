@@ -2,6 +2,17 @@ import { appendFile, mkdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { contextTokensOfEvents, headroomFloor } from './lib/session-context.js'
+import {
+  CONTENT_REJECTED_TEXT,
+  PARAM_INVALID_TEXT,
+  COMPACTION_FAILED_TEXT,
+  applyParamOverride,
+  isCompactionFailedText,
+  isContentRejectedText,
+  isParamErrorText,
+  mergeParamOverride,
+  parseParamOverride,
+} from './lib/param-compat.js'
 
 // [@ 2026-10-22T02:42:00+08:00 | 模型故障自动切换,failover,agent/request-error,冷却熔断 | 项目 | failover.js#L1-L480 | 关联:index.js#L55,ex-_deepseek-ai_dsh-agent-loop_lib_index.js#L1136-L1146,ex-_deepseek-ai_dsh-llm-retry_lib_index.js#L151-L184]
 // 模型故障自动切换（failover）。
@@ -46,6 +57,9 @@ const BASE_CODES = [
   //   provider-x 某模型   → `Illegal API invocation from an unapproved channel`
   // 这不是「用户的请求有问题」，换模型完全有效；当成不可切换就是「切了个空」。
   'UNUSABLE',
+  // 模型切换时压缩失败：目标模型装不下当前历史。它要的是「换更大的窗口」，
+  // 不能只靠别名伪装成 CONTEXT_WINDOW_EXCEEDED，否则状态里看不出是哪类失败。
+  'COMPACTION_FAILED',
 ]
 
 // 只有显式开启才纳入：凭证类（同厂商内换模型没用（共享凭证），跨厂商才有意义）
@@ -53,7 +67,16 @@ const OPTIONAL_CODES = ['AUTH', 'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL']
 // CONTEXT_WINDOW_EXCEEDED 曾经和凭证类一起放在 OPTIONAL_CODES 里（默认不切换）——
 // 这是错的：凭证失效换同厂商没用，但**窗口装不下换大窗口模型完全有用**（2026-10-22 实测事故）。
 // 它现在属于 BASE_CODES；这里只放「跨厂商才有意义」的凭证类。
-const KNOWN_CODES = new Set([...BASE_CODES, ...OPTIONAL_CODES, 'UNKNOWN', 'ABORTED', 'INVALID_REQUEST'])
+const KNOWN_CODES = new Set([
+  ...BASE_CODES,
+  ...OPTIONAL_CODES,
+  'UNKNOWN',
+  'ABORTED',
+  'INVALID_REQUEST',
+  'PARAM_INVALID',
+  'CONTENT_REJECTED',
+  'COMPACTION_FAILED',
+])
 
 // 宿主给的原始码是否本来就认识 —— 用来把「认得出来」和「真认不出来」分开。
 // 注意必须排除 UNKNOWN：它字面上在码表里，但语义就是「宿主也不知道这是什么」，
@@ -70,7 +93,7 @@ const CODE_ALIASES = {
   NETWORK_ERROR: 'TRANSPORT',
   STREAM_INCOMPLETE: 'TRANSPORT',
   INCOMPLETE_STREAM: 'TRANSPORT',
-  MODEL_SWITCH_COMPACTION_FAILED: 'CONTEXT_WINDOW_EXCEEDED',
+  MODEL_SWITCH_COMPACTION_FAILED: 'COMPACTION_FAILED',
 }
 
 // 凭证类错误：同一厂商内换模型没用（共用一套 key/账号），必须出到别的厂商才算真换了。
@@ -137,6 +160,9 @@ const DEFAULTS = {
   // 用户明确要求放开（2026-10-22），代价是数据可能发到另一家、计费口径变化。
   allowCrossProvider: true,
   maxSwitchesPerTurn: 3,
+  // 同一模型因请求参数不兼容（max_tokens 超限 / temperature 只允许 1）时，
+  // 先学参数并同模型重试，不消耗切换预算。默认 2 次：够覆盖「上限 + 温度」两类叠加。
+  maxParamRepairs: 2,
   // 同一个厂商在一轮里连续失败到第几次，就判定为「厂商级故障」并强制跨厂商换。
   // 为什么需要：整个 provider 的网关不可达时，同厂商内的模型共用同一个 baseURL，
   // 换模型只是把同一堵墙撞 N 次，最后耗尽预算放弃 —— 用户看到的是「切了但没完成」。
@@ -245,6 +271,17 @@ export function createFailover(ctx, deps = {}) {
   let excludeRe = compile(cfg.exclude)
 
   const cooldowns = new Map() // key -> { until, code, count, model }
+  // route -> { maxTokensCap?, dropTemperature?, updatedAt }
+  // 来源：错误文案学习、目录/模型元数据。onRequest 返回配置时应用；stream/prepare 重试也同步应用。
+  const paramOverrides = new Map()
+  // `${sessionId}\0${turn}\0${routeKey}` -> 已修复次数（防止同一轮同一 route 无限重试）
+  const paramRepairs = new Map()
+  // sessionId -> { from, to, turn/fromTurn, at, agent }：切换已发起、等待 assistant/message 确认落地
+  const pendingSwitches = new Map()
+  // sessionId -> { provider, model, at, from }：最近一次确认落地的目标
+  const lastLanded = new Map()
+  // route -> { cap, at }：目录 maxTokens 元数据缓存
+  const catalogParamCache = new Map()
   // 地区封锁的厂商（进程级永不过期）：403「not available in your country」是**通道属性**，
   // 不是模型瞬时故障，也不会自己好 —— 换模型、等冷却都无效，只能整条通道退出候选。
   // 只在内存里，重启后重新学一次（避免把一次偶发 403 永久写死进配置）。
@@ -279,7 +316,13 @@ export function createFailover(ctx, deps = {}) {
     errorHook: 0, // agent/request-error 进入次数（0 = 钩子没接上）
     errorCodes: {}, // 宿主原始失败码 -> 次数（含未归一的自造码）
     triggered: 0,
-    switched: 0,
+    switched: 0, // 已发起切换的次数（不等于目标模型真的成功响应）
+    landed: 0, // 切换目标真的产出 assistant/message 的次数（唯一落地成功判据）
+    switchFailed: 0, // 已发起但确认未落地的切换次数
+    compactionFailed: 0, // 模型切换时压缩失败（MODEL_SWITCH_COMPACTION_FAILED）的次数
+    paramRepairs: 0, // 参数兼容修复并同模型重试的次数
+    paramLearned: 0, // 学到新的 route 参数覆盖的次数
+    contentRejected: 0, // 内容审核拒绝的次数（不换模型、不续写）
     gaveUp: 0,
     preempted: 0, // 请求前就避开冷却模型的次数
     autoPicks: 0, // Auto 模式主动挑模型的次数
@@ -478,6 +521,301 @@ export function createFailover(ctx, deps = {}) {
     return set
   }
 
+  // ---- 参数兼容 / 切换落地确认（P0）----
+  function paramOverrideOf(route) {
+    if (!route?.provider || !route?.model) return undefined
+    return paramOverrides.get(keyOf(route))
+  }
+
+  function rememberParamOverride(route, patch) {
+    if (!route?.provider || !route?.model || !patch) return undefined
+    const key = keyOf(route)
+    const previous = paramOverrides.get(key) ?? {}
+    const merged = mergeParamOverride(previous, patch)
+    if (!merged) return previous.maxTokensCap || previous.dropTemperature ? previous : undefined
+    const changed =
+      merged.maxTokensCap !== previous.maxTokensCap ||
+      merged.dropTemperature !== previous.dropTemperature
+    const next = { ...merged, updatedAt: Date.now() }
+    paramOverrides.set(key, next)
+    if (changed) stats.paramLearned += 1
+    if (paramOverrides.size > 500) {
+      const oldest = paramOverrides.keys().next().value
+      if (oldest !== undefined) paramOverrides.delete(oldest)
+    }
+    return next
+  }
+
+  function learnParamOverride(route, text) {
+    const patch = parseParamOverride(text)
+    if (!patch) return undefined
+    const before = paramOverrideOf(route)
+    const after = rememberParamOverride(route, patch)
+    if (!after) return undefined
+    const changed =
+      !before ||
+      after.maxTokensCap !== before.maxTokensCap ||
+      after.dropTemperature !== before.dropTemperature
+    return { override: after, changed, patch }
+  }
+
+  function applyParamCompat(config, route) {
+    if (!config || typeof config !== 'object') return config
+    const target = route ?? (config.provider && config.model ? config : undefined)
+    const override = paramOverrideOf(target)
+    if (!override) return config
+    return applyParamOverride(config, override)
+  }
+
+  function applyRequestParamCompat(request) {
+    if (!request || typeof request !== 'object') return request
+    if (!request.provider || !request.model) return request
+    return applyParamCompat(request, { provider: request.provider, model: request.model })
+  }
+
+  async function learnCatalogParamCap(route) {
+    if (!route?.provider || !route?.model || typeof deps.catalogOf !== 'function') return undefined
+    const key = keyOf(route)
+    const cached = catalogParamCache.get(key)
+    const TTL_MS = 5 * 60_000
+    if (cached && Date.now() - cached.at < TTL_MS) return cached.cap || undefined
+    let cap = 0
+    try {
+      const list = (await deps.catalogOf(route.provider, { allowFetch: false })) ?? []
+      const hit = Array.isArray(list) ? list.find((model) => model && model.id === route.model) : undefined
+      const raw = Number(hit?.maxTokens ?? hit?.maxOutputTokens ?? hit?.max_output_tokens)
+      if (Number.isFinite(raw) && raw >= 1 && raw <= 10_000_000) cap = Math.floor(raw)
+    } catch {
+      // 目录拿不到不是错误：保持已学到的覆盖即可
+    }
+    catalogParamCache.set(key, { cap, at: Date.now() })
+    if (catalogParamCache.size > 500) catalogParamCache.clear()
+    if (cap > 0) rememberParamOverride(route, { maxTokensCap: cap })
+    return cap || undefined
+  }
+
+  function paramRepairKey(sessionId, turn, route) {
+    return `${sessionId ?? ''}${SEP}${turn ?? 0}${SEP}${keyOf(route)}`
+  }
+
+  function paramRepairCount(sessionId, turn, route) {
+    return paramRepairs.get(paramRepairKey(sessionId, turn, route)) ?? 0
+  }
+
+  function markParamRepair(sessionId, turn, route) {
+    const key = paramRepairKey(sessionId, turn, route)
+    const next = (paramRepairs.get(key) ?? 0) + 1
+    paramRepairs.set(key, next)
+    if (paramRepairs.size > 400) {
+      const oldest = paramRepairs.keys().next().value
+      if (oldest !== undefined) paramRepairs.delete(oldest)
+    }
+    return next
+  }
+
+  function recordPendingSwitch(sessionId, from, to, turn, agent) {
+    if (!sessionId || !to?.provider || !to?.model) return
+    pendingSwitches.delete(sessionId)
+    pendingSwitches.set(sessionId, {
+      from: from?.provider && from?.model ? { provider: from.provider, model: from.model } : undefined,
+      to: { provider: to.provider, model: to.model },
+      turn,
+      fromTurn: turn,
+      at: Date.now(),
+      agent,
+    })
+    if (pendingSwitches.size > 500) {
+      const oldest = pendingSwitches.keys().next().value
+      if (oldest !== undefined) pendingSwitches.delete(oldest)
+    }
+  }
+
+  function markPendingFailed(sessionId, reason, detail = {}) {
+    const pending = pendingSwitches.get(sessionId)
+    if (!pending) return false
+    pendingSwitches.delete(sessionId)
+    stats.switchFailed += 1
+    note({
+      kind: 'switch-failed',
+      sessionId,
+      from: pending.from ? describe(pending.from) : undefined,
+      to: describe(pending.to),
+      reason,
+      ...detail,
+    })
+    logger?.warn?.(
+      `[model-health] failover: 切换到 ${describe(pending.to)} 未落地（${reason}${detail?.code ? `:${detail.code}` : ''}）`,
+    )
+    return true
+  }
+
+  function confirmLanded(sessionId, provider, model, event) {
+    const pending = pendingSwitches.get(sessionId)
+    if (!pending) return false
+    if (pending.to.provider !== provider || pending.to.model !== model) return false
+    pendingSwitches.delete(sessionId)
+    stats.landed += 1
+    lastLanded.set(sessionId, {
+      provider,
+      model,
+      at: Date.now(),
+      from: pending.from,
+      turn: event?.data?.turn ?? pending.turn,
+    })
+    if (lastLanded.size > 500) {
+      const oldest = lastLanded.keys().next().value
+      if (oldest !== undefined) lastLanded.delete(oldest)
+    }
+    note({
+      kind: 'landed',
+      sessionId,
+      turn: event?.data?.turn ?? pending.turn,
+      from: pending.from ? describe(pending.from) : undefined,
+      to: `${provider}/${model}`,
+    })
+    logger?.info?.(`[model-health] failover: 切换目标 ${provider}/${model} 已真实响应（landed=${stats.landed}）`)
+    return true
+  }
+
+  function parseCompactionTarget(text) {
+    const match = String(text ?? '').match(/Cannot switch to\s+([^\s:]+)\s*:\s*context compaction failed/i)
+    if (!match) return undefined
+    const raw = match[1]
+    const at = raw.indexOf('/')
+    if (at <= 0 || at === raw.length - 1) return undefined
+    return { provider: raw.slice(0, at), model: raw.slice(at + 1) }
+  }
+
+  function agentForSession(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+    try {
+      const registry = typeof ctx.get === 'function' ? ctx.get('agents') : ctx.agents
+      const agent = registry?.get?.(sessionId)
+      if (agent) return agent
+    } catch {}
+    try {
+      const record = ctx.sessions?.get?.(sessionId)
+      if (record && typeof record.then !== 'function') return record.agent ?? record
+    } catch {}
+    return undefined
+  }
+
+  async function handleCompactionFailure(session, event, error) {
+    const sessionId = session?.id
+    if (!sessionId) return
+    const turn = Number.isInteger(event?.data?.turn) ? event.data.turn : undefined
+    const text = textOf(error, error?.cause)
+    const pending = pendingSwitches.get(sessionId)
+    const parsed = parseCompactionTarget(text)
+    const pin = pins.get(sessionId)
+    const target = pending?.to ?? parsed ?? (pin ? { provider: pin.provider, model: pin.model } : undefined)
+    stats.compactionFailed += 1
+    const failedPending =
+      pending &&
+      (!Number.isInteger(turn) || !Number.isInteger(pending.fromTurn) || turn > pending.fromTurn)
+    if (failedPending) {
+      markPendingFailed(sessionId, 'compaction-failed', {
+        code: error?.code ?? 'MODEL_SWITCH_COMPACTION_FAILED',
+        turn,
+      })
+    }
+    if (!target) {
+      note({
+        kind: 'compaction-failed',
+        sessionId,
+        turn,
+        code: error?.code ?? 'MODEL_SWITCH_COMPACTION_FAILED',
+        text: text.slice(0, 120),
+        reason: 'no-target',
+      })
+      return
+    }
+    cool(target, 'COMPACTION_FAILED')
+    note({
+      kind: 'compaction-failed',
+      sessionId,
+      turn,
+      route: describe(target),
+      code: error?.code ?? 'MODEL_SWITCH_COMPACTION_FAILED',
+      text: text.slice(0, 120),
+    })
+    logger?.warn?.(
+      `[model-health] failover: 切换到 ${describe(target)} 时压缩失败（上下文装不下），冷却该目标并改选更大窗口`,
+    )
+    const agent = pending?.agent ?? agentForSession(sessionId)
+    if (!agent) {
+      note({ kind: 'compaction-failed', sessionId, turn, route: describe(target), reason: 'no-agent' })
+      return
+    }
+    // readContextTokens 接受 agent（含 session.snapshotEvents）或 sessionId；
+    // 这里拿到的是 session 对象，需要包成 { session } 才能读到真实 usage。
+    const contextTokens = readContextTokens(agent ?? (session ? { session } : sessionId), { fresh: true })
+    const failureWindow = windowNeedOf(target, error, error?.cause)
+    const hardWindow = Math.max(contextTokens, failureWindow)
+    const minWindow = headroomFloor(hardWindow, cfg.windowHeadroomTokens) || failureWindow
+    const autoEntry = autoEntryFor(sessionId, agent)
+    const auto = autoEntry !== undefined
+    const next_ = await pick(target, {
+      otherProvidersOnly: false,
+      minWindow,
+      hardWindow,
+      ...poolOptionsOf(agent),
+    })
+    if (!next_) {
+      stats.gaveUp += 1
+      note({
+        kind: 'compaction-exhausted',
+        sessionId,
+        turn,
+        route: describe(target),
+        ...minWindow ? { need: minWindow } : {},
+      })
+      logger?.warn?.(
+        `[model-health] failover: 压缩失败后没有装得下当前上下文的可用候选${minWindow ? `（需要 ≥${minWindow} tokens 窗口）` : ''}`,
+      )
+      return
+    }
+    if (!budgetLeft(sessionId, turn ?? 0, auto)) {
+      stats.gaveUp += 1
+      note({ kind: 'budget', sessionId, turn, code: 'COMPACTION_FAILED', from: describe(target) })
+      return
+    }
+    spend(sessionId, turn ?? 0)
+    const effort = await alignEffort(target, next_)
+    const previous = pins.get(sessionId)
+    setPin(sessionId, {
+      turn: turn ?? previous?.turn ?? 0,
+      provider: next_.provider,
+      model: next_.model,
+      ...effort === undefined ? {} : { effort },
+      origin: previous?.origin ?? { provider: target.provider, model: target.model },
+      switches: (previous?.switches ?? 0) + 1,
+      sticky: auto,
+    })
+    const applied = applyRoute(agent, next_, effort)
+    if (auto && autoEntry) {
+      autoEntry.applied = { provider: next_.provider, model: next_.model }
+      autoEntry.appliedVia = applied
+      delete autoEntry.userRoute
+      autoEntry.origin ??= { provider: target.provider, model: target.model }
+    }
+    stats.switched += 1
+    recordPendingSwitch(sessionId, target, next_, turn, agent)
+    note({
+      kind: 'switch',
+      sessionId,
+      turn,
+      code: 'COMPACTION_FAILED',
+      reason: 'compaction-failed',
+      from: describe(target),
+      to: describe(next_),
+      applied,
+    })
+    logger?.warn?.(
+      `[model-health] failover: 压缩失败后改选更大窗口 ${describe(next_)}（applied=${applied}）`,
+    )
+  }
+
   // 5xx 的具体状态码形如 HTTP_502，按前缀判定。
   // Auto 模式下放宽为「除了用户主动中断，任何失败都换」—— 用户选 Auto 的语义就是
   // 「我不关心是哪个模型，只要任务别断」。
@@ -487,6 +825,8 @@ export function createFailover(ctx, deps = {}) {
     // 换下一个模型只会再撞同一堵墙，而且每个撞一次就把全池子冷却光（真机 25 个模型全灭）。
     // 所以它必须排在最前面直接判 false，不能被下面 routeAllErrors 的"一律切换"吞掉。
     if (code === 'ROUTE_CONFLICT') return false
+    // 参数不兼容由同模型参数修复处理；内容审核是内容本身被拒，换模型/续写都不该发生。
+    if (code === 'PARAM_INVALID' || code === 'CONTENT_REJECTED') return false
     // ABORTED = 用户主动按停。默认不切：这不是「能不能救」的问题，是不该替用户改主意。
     if (code === 'ABORTED') return cfg.routeAborted === true
     // 一律切换模式（用户 2026-10-23 指定为默认）：只要不是用户按停，就去试下一个模型。
@@ -524,6 +864,12 @@ export function createFailover(ctx, deps = {}) {
     // 表示**插件/会话上下文已经销毁**，请求根本没发出去。这类错换模型、换厂商都无效，
     // 必须排在最前面，否则会被下面的 5xx/网络规则误判成可切换故障，白白切一轮（2026-10-23 实测）。
     [/inactive context|cannot get required service|sessionProjections/i, 'INFRA'],
+    // 内容审核拒绝：同一段内容续写/换模型都不该自动继续。
+    [CONTENT_REJECTED_TEXT, 'CONTENT_REJECTED'],
+    // 参数错误：先学参数并同模型修复重试，不消耗切换预算。
+    [PARAM_INVALID_TEXT, 'PARAM_INVALID'],
+    // 压缩失败：目标是换更大的窗口，而不是当作普通窗口超限或未知错误。
+    [COMPACTION_FAILED_TEXT, 'COMPACTION_FAILED'],
     [/refresh[_ ]token|重新登录|未登录|unauthori[sz]ed|invalid[ _-]?api[ _-]?key|api[ _-]?key|凭证|credential|access[ _-]?token/i, 'AUTH'],
     [/insufficient[ _-]?balance|余额|额度|credits?[ _-]?(exhausted|insufficient)|quota[ _-]?(exceeded|exhausted)|超出配额/i, 'QUOTA'],
     [/rate[ _-]?limit|too many requests|\b429\b|freestyle[ _-]?limit/i, 'RATE_LIMIT'],
@@ -556,14 +902,22 @@ export function createFailover(ctx, deps = {}) {
   // 返回 { code, raw, refined }：raw 永远保留宿主给的原始码，方便对账。
   function classify(rawCode, ...source) {
     const code = String(rawCode ?? 'UNKNOWN')
+    const text = textOf(...source)
     // 别名优先：宿主自造码（如 UPSTREAM）先归一，再走后面的判定
     const alias = CODE_ALIASES[code]
-    if (alias) return { code: alias, raw: code, refined: true, text: textOf(...source).slice(0, 120) }
-    // INVALID_REQUEST 默认不可切换（请求本身有问题）。但有一类「INVALID_REQUEST」其实是
-    // **候选/通道不可用**（实测 provider-x: `Illegal API invocation from an unapproved channel`）——
-    // 这类换模型立刻就好，当成不可切换等于白死一轮。只在文案命中时才改写，其余原样放行。
+    if (alias) return { code: alias, raw: code, refined: true, text: text.slice(0, 120) }
+    // INVALID_REQUEST 默认不可切换（请求本身有问题）。但需要先区分：
+    //   ① 内容审核拒绝 → CONTENT_REJECTED（不换模型、不续写）
+    //   ② 请求参数不兼容 → PARAM_INVALID（学参数、同模型修复重试）
+    //   ③ 候选/通道不可用 → UNUSABLE（换模型有效）
+    // 其余 generic INVALID_REQUEST 保持原样。
     if (code === 'INVALID_REQUEST') {
-      const text = textOf(...source)
+      if (isContentRejectedText(text)) {
+        return { code: 'CONTENT_REJECTED', raw: code, refined: true, text: text.slice(0, 120) }
+      }
+      if (isParamErrorText(text)) {
+        return { code: 'PARAM_INVALID', raw: code, refined: true, text: text.slice(0, 120) }
+      }
       if (CANDIDATE_DEFECT_TEXT.test(text)) {
         return { code: 'UNUSABLE', raw: code, refined: true, text: text.slice(0, 120) }
       }
@@ -573,7 +927,6 @@ export function createFailover(ctx, deps = {}) {
     // 照单全收会把自定义码（如 preflight_compress_failed 包装出来的）漏成「不可切换」。
     // 注意 UNKNOWN 本身不算「已知码」，否则文本归类会被整个跳过（27 组回归踩过）。
     if (code !== 'UNKNOWN' && (KNOWN_CODES.has(code) || /^HTTP_\d+$/.test(code))) return { code, raw: code, refined: false }
-    const text = textOf(...source)
     if (!text) return { code, raw: code, refined: false }
     for (const [re, mapped] of MESSAGE_RULES) {
       if (re.test(text)) return { code: mapped, raw: code, refined: true, text: text.slice(0, 120) }
@@ -614,6 +967,10 @@ export function createFailover(ctx, deps = {}) {
     if (req) need = Number(req[1].replace(/,/g, ''))
     const win = text.match(/exceeds the model window\s*([\d,]+)/i)
     if (win && route) learnWindow(route.provider, route.model, Number(win[1].replace(/,/g, '')))
+    // 压缩失败：summary is not smaller than the shadowed content (A estimated framed tokens >= B)
+    // B 是被遮蔽的历史规模，目标窗口至少要装得下它。
+    const compact = text.match(/estimated framed tokens\s*>=\s*([\d,]+)/i)
+    if (compact) need = Math.max(need, Number(compact[1].replace(/,/g, '')))
     return need
   }
 
@@ -756,7 +1113,7 @@ export function createFailover(ctx, deps = {}) {
     // 否则 25 个模型会在几分钟内被逐个"判死"，而它们其实一个都没坏。
     if (code === 'ROUTE_CONFLICT') return 0
     // 窗口不够和额度一样是「不会自己好」的故障：模型的 contextWindow 是物理属性
-    const quota = /QUOTA/.test(code) || code === 'CONTEXT_WINDOW_EXCEEDED'
+    const quota = /QUOTA/.test(code) || code === 'CONTEXT_WINDOW_EXCEEDED' || code === 'COMPACTION_FAILED'
     const base = quota ? cfg.quotaCooldownMs : cfg.cooldownMs
     // 连续命中同一模型时指数退避，避免在少数模型之间来回抖动
     const previous = cooldowns.get(keyOf(route))
@@ -1300,6 +1657,77 @@ export function createFailover(ctx, deps = {}) {
     const sessionId = agent.session?.id
     const autoEntry = sessionId ? autoEntryFor(sessionId, agent) : undefined
     const auto = autoEntry !== undefined
+    const failText = textOf(failure, failure?.cause)
+
+    // 参数不兼容：先学参数覆盖，再让宿主在同一 step 内用同模型重试。
+    // 不调用 next()（下游 llm-retry 只会拿同一份非法参数重试），也不消耗切换预算。
+    if (code === 'PARAM_INVALID') {
+      const route = currentRoute(agent, payload)
+      if (!route) {
+        note({ kind: 'param-invalid', sessionId, turn: payload.turn, code, raw: verdict.raw, text: verdict.text, reason: 'no-route' })
+        return next()
+      }
+      const learned = learnParamOverride(route, failText)
+      const override = paramOverrideOf(route)
+      const maxRepairs = Math.max(1, Math.floor(Number(cfg.maxParamRepairs) || 2))
+      const used = paramRepairCount(sessionId, payload?.turn, route)
+      if (override && used < maxRepairs) {
+        const attempt = markParamRepair(sessionId, payload?.turn, route)
+        stats.paramRepairs += 1
+        note({
+          kind: 'param-repair',
+          sessionId,
+          turn: payload.turn,
+          route: describe(route),
+          code,
+          raw: verdict.raw,
+          attempt,
+          maxRepairs,
+          ...override.maxTokensCap === undefined ? {} : { maxTokensCap: override.maxTokensCap },
+          ...override.dropTemperature === true ? { dropTemperature: true } : {},
+          learned: learned?.changed === true,
+          text: verdict.text,
+        })
+        logger?.warn?.(
+          `[model-health] failover: ${describe(route)} 参数不兼容（${verdict.text || failText || verdict.raw}），` +
+            `已学习参数覆盖（maxTokens=${override.maxTokensCap ?? '保持'}，dropTemperature=${override.dropTemperature === true}），` +
+            `同模型重试 ${attempt}/${maxRepairs}，不消耗切换预算`,
+        )
+        return { kind: 'retry' }
+      }
+      note({
+        kind: 'param-unfixable',
+        sessionId,
+        turn: payload.turn,
+        route: describe(route),
+        code,
+        raw: verdict.raw,
+        text: verdict.text,
+        reason: override ? 'repair-budget-exhausted' : 'unparsed-parameter-limit',
+      })
+      logger?.warn?.(
+        `[model-health] failover: ${describe(route)} 参数不兼容但无法继续修复（${override ? '重试次数已用尽' : '文案未给出可学习的限制'}），不切换模型`,
+      )
+      return next()
+    }
+
+    // 内容审核拒绝：不是模型故障，不冷却、不换模型；auto-continue 也会明确阻断续写。
+    if (code === 'CONTENT_REJECTED') {
+      stats.contentRejected += 1
+      const route = currentRoute(agent, payload)
+      note({
+        kind: 'content-rejected',
+        sessionId,
+        turn: payload.turn,
+        ...route ? { route: describe(route) } : {},
+        code,
+        raw: verdict.raw,
+        text: verdict.text,
+      })
+      logger?.warn?.(`[model-health] failover: 内容审核拒绝（${verdict.text || failText || verdict.raw}），不换模型、不自动续写`)
+      return next()
+    }
+
     const routable = routeable(code, auto)
     // 「候选自己坏了」这类失败必须回流成健康状态：探测 ok 只证明端点+模型名存在，
     // 证明不了它在真实请求形状下能用。回流后这类模型才会退出选择器（用户报的第二个问题）。
@@ -1361,12 +1789,12 @@ export function createFailover(ctx, deps = {}) {
     }
 
     // 同模型重试只对「瞬时」故障有意义。两类故障重试 100 次也不会好，必须立刻换：
-    //  - CONTEXT_WINDOW_EXCEEDED：窗口是模型物理属性（实测 502 preflight_compress_failed 连撞两次）
+    //  - CONTEXT_WINDOW_EXCEEDED / COMPACTION_FAILED：窗口是模型物理属性（实测 502 preflight_compress_failed 连撞两次）
     //  - 免费层/额度用尽（FreeUsageLimitError、Insufficient Balance）：同模型短期内不会恢复
     //    （实测 FreeUsageLimitError 被下游同模型重试 5 次全空转，用户被迫手动中止）
-    const failText = textOf(failure, failure?.cause)
     const futileSameModelRetry =
       code === 'CONTEXT_WINDOW_EXCEEDED' ||
+      code === 'COMPACTION_FAILED' ||
       // 地区封锁：同一模型/同一通道重试 100 次还是同一句 403（2026-10-25 实测）
       code === 'REGION_BLOCKED' ||
       // 「unapproved channel」「model_error」重试 100 次还是同一句：是资格问题，不是瞬时抖动。
@@ -1395,8 +1823,31 @@ export function createFailover(ctx, deps = {}) {
       return downstream
     }
 
+    const pendingBefore = pendingSwitches.get(sessionId)
+    if (pendingBefore) {
+      const targetFailed = route && pendingBefore.to.provider === route.provider && pendingBefore.to.model === route.model
+      const laterTurn =
+        Number.isInteger(payload?.turn) &&
+        Number.isInteger(pendingBefore.fromTurn) &&
+        payload.turn > pendingBefore.fromTurn
+      if (targetFailed || laterTurn) {
+        markPendingFailed(sessionId, `request-error:${code}`, { code, turn: payload.turn })
+      }
+    }
+
     stats.triggered += 1
     const until = cool(route, code)
+    if (code === 'COMPACTION_FAILED') {
+      stats.compactionFailed += 1
+      note({
+        kind: 'compaction-failed',
+        sessionId,
+        turn: payload.turn,
+        route: describe(route),
+        raw: verdict.raw,
+        text: verdict.text,
+      })
+    }
 
     // 地区封锁：整条通道退出候选（见 regionBlocked 注释）。
     // 必须在这里学，而不是等 healthy() 的 30 分钟厂商黑名单 —— 那套要求「同厂商 2 个不同模型失败」，
@@ -1446,8 +1897,11 @@ export function createFailover(ctx, deps = {}) {
       return futileSameModelRetry ? undefined : downstream
     }
 
-    // 窗口类故障：带上「至少要多大窗口」，别把请求再塞进装不下的模型
-    const failureWindow = code === 'CONTEXT_WINDOW_EXCEEDED' ? windowNeedOf(route, failure, failure?.cause) : 0
+    // 窗口/压缩失败：带上「至少要多大窗口」，别把请求再塞进装不下的模型
+    const failureWindow =
+      code === 'CONTEXT_WINDOW_EXCEEDED' || code === 'COMPACTION_FAILED'
+        ? windowNeedOf(route, failure, failure?.cause)
+        : 0
     // 任何切换都必须装得下「当前上下文 + 输出余量」。
     // 2026-12-09 事故：只按「当前模型报错」换模型，把 240k 上下文塞进 256k 窗口的免费小模型，
     // billion-context 立刻注入压缩提示，弱模型把提示当任务，两轮 max-tokens 全跑偏。
@@ -1503,6 +1957,7 @@ export function createFailover(ctx, deps = {}) {
       }
     }
     stats.switched += 1
+    recordPendingSwitch(sessionId, route, next_, payload.turn, agent)
     // 同步「我们上一次真正生效的 route」，否则下一轮会把自己切的结果误判成用户手动改选。
     // controller 路径会话里已经是 next_；只能请求层改写时会话里仍是 route（pin.origin 兜底识别）。
     lastRoutes.set(
@@ -1521,6 +1976,7 @@ export function createFailover(ctx, deps = {}) {
       from: describe(route),
       to: describe(next_),
       applied,
+      ...code === 'COMPACTION_FAILED' ? { reason: 'compaction-failed' } : {},
       cooldownUntil: until,
     })
     logger?.warn?.(
@@ -1556,6 +2012,12 @@ export function createFailover(ctx, deps = {}) {
     const sessionId = agent?.session?.id
     if (!sessionId) return resolved
     const turn = payload?.turn ?? 0
+    // 目录/模型元数据里的 maxTokens 也是参数上限来源之一；缓存 5 分钟，拿不到不影响路由。
+    if (resolved.provider && resolved.model) {
+      try {
+        await learnCatalogParamCap({ provider: resolved.provider, model: resolved.model })
+      } catch {}
+    }
     // 子代理通过 session.header.parentSession 继承父会话的 Auto
     const autoEntry = autoEntryFor(sessionId, agent)
     const auto = autoEntry !== undefined
@@ -1563,11 +2025,18 @@ export function createFailover(ctx, deps = {}) {
     const sameRoute = (a, b) => Boolean(b) && a.provider === b.provider && a.model === b.model
     const lastEffective = lastRoutes.get(sessionId)
     // 每次真正生效的返回都要记下来，否则「这次变了」分不清是我们自己切的还是用户切的。
+    // 同时在这里应用已学到的参数兼容覆盖（只改 maxTokens / temperature，不动 provider/model/reasoningEffort）。
     const ret = (config) => {
-      if (config && typeof config === 'object' && config.provider) {
-        lastRoutes.set(sessionId, { provider: config.provider, model: config.model })
+      const adjusted = applyParamCompat(
+        config,
+        config && typeof config === 'object' && config.provider && config.model
+          ? { provider: config.provider, model: config.model }
+          : undefined,
+      )
+      if (adjusted && typeof adjusted === 'object' && adjusted.provider) {
+        lastRoutes.set(sessionId, { provider: adjusted.provider, model: adjusted.model })
       }
-      return config
+      return adjusted
     }
 
     // [@ 2026-11-06T02:15:00+08:00 | 恢复强制 Auto + 选择器常锁,请求层不再 overrideConfig | 修复 | failover.js#L1231-L1271 | 关联:failover.js#L152]
@@ -1792,6 +2261,7 @@ export function createFailover(ctx, deps = {}) {
         const applied = applyRoute(agent, pick_, effort)
         stats.preempted += 1
         stats.switched += 1
+        recordPendingSwitch(sessionId, resolved, pick_, turn, agent)
         note({
           kind: 'preempt',
           sessionId,
@@ -1853,6 +2323,83 @@ export function createFailover(ctx, deps = {}) {
       return once()
     })
   })
+
+  // ---- 切换落地确认 + 压缩失败处理（session/event 观察器）----
+  // 宿主 agent 请求走 preparedCall.stream，不经过被包装的 ctx.llm.stream；
+  // 唯一权威的成功信号是会话事件 assistant/message 的 message.source.provider/model。
+  // 因此 switched 只是「发起了切换」，landed 必须由这里确认。
+  const disposeSessionEvents = (() => {
+    try {
+      if (typeof ctx.on !== 'function') return () => {}
+      return ctx.on(
+        'session/event',
+        (session, event) => {
+          try {
+            if (!session || !event || typeof event !== 'object') return
+            const sessionId = session.id
+            if (typeof sessionId !== 'string' || sessionId.length === 0) return
+            const type = event.type
+            if (type === 'assistant/message') {
+              const data = event.data && typeof event.data === 'object' ? event.data : undefined
+              const message = data?.message && typeof data.message === 'object' ? data.message : undefined
+              const source = message?.source ?? data?.source
+              if (!source || typeof source.provider !== 'string' || typeof source.model !== 'string') return
+              const pending = pendingSwitches.get(sessionId)
+              if (!pending) return
+              const turn = Number.isInteger(data?.turn) ? data.turn : undefined
+              if (pending.to.provider === source.provider && pending.to.model === source.model) {
+                confirmLanded(sessionId, source.provider, source.model, event)
+                return
+              }
+              if (
+                pending.from &&
+                pending.from.provider === source.provider &&
+                pending.from.model === source.model &&
+                Number.isInteger(turn) &&
+                Number.isInteger(pending.fromTurn) &&
+                turn > pending.fromTurn
+              ) {
+                markPendingFailed(sessionId, 'assistant-from-previous-route', { code: 'ROUTE_NOT_APPLIED', turn })
+              }
+              return
+            }
+            if (type !== 'turn/end') return
+            const data = event.data && typeof event.data === 'object' ? event.data : undefined
+            const reason = data?.reason
+            const turn = Number.isInteger(data?.turn) ? data.turn : undefined
+            const pending = pendingSwitches.get(sessionId)
+            const laterTurn =
+              pending &&
+              (!Number.isInteger(turn) || !Number.isInteger(pending.fromTurn) || turn > pending.fromTurn)
+            if (reason?.kind === 'error') {
+              const error = reason.error
+              const code = String(error?.code ?? '')
+              const message = String(error?.message ?? '')
+              const text = `${code} ${message}`
+              if (code === 'MODEL_SWITCH_COMPACTION_FAILED' || isCompactionFailedText(text)) {
+                void handleCompactionFailure(session, event, error).catch((failure) => {
+                  logger?.warn?.(`[model-health] failover: 压缩失败处理异常: ${failure?.message ?? failure}`)
+                })
+                return
+              }
+            }
+            if (laterTurn) {
+              markPendingFailed(sessionId, `turn-end:${reason?.kind ?? 'unknown'}`, {
+                ...reason?.kind === 'error' ? { code: String(reason.error?.code ?? '') } : {},
+                turn,
+              })
+            }
+          } catch (error) {
+            logger?.warn?.(`[model-health] failover: session/event 处理异常: ${error?.message ?? error}`)
+          }
+        },
+        { global: true },
+      )
+    } catch (error) {
+      logger?.warn?.(`[model-health] failover: 无法订阅 session/event（landed 确认不可用）: ${error?.message ?? error}`)
+      return () => {}
+    }
+  })()
 
   // ---- 扩展点 3：llm.stream 兜底（覆盖不走 agent 循环的模型调用）----
   // 上下文压缩（dsh-compaction-basic）和自动审查（dsh-experimental-auto-review）都是
@@ -2050,13 +2597,13 @@ export function createFailover(ctx, deps = {}) {
           }, { once: true })
         } catch {}
         const { reasoningEffort: _inheritedEffort, ...requestRest } = request
-        const attemptRequest = {
+        const attemptRequest = applyRequestParamCompat({
           ...requestRest,
           [REVIEW_HANDLED]: true,
           provider: route.provider,
           model: route.model,
           ...(Number(cfg.reviewMaxTokens) > 0 ? { maxTokens: Math.floor(Number(cfg.reviewMaxTokens)) } : {}),
-        }
+        })
         const chunks = []
         let thrown = null
         let failure = null
@@ -2166,7 +2713,9 @@ export function createFailover(ctx, deps = {}) {
       // 看不到「流正常结束但内容是散文」这种把工具全部拦死的故障。
       if (cfg.enabled !== false && cfg.reviewGuard !== false && isReviewRequest(request)) return reviewStream(request, rest)
       // 首次调用只走我们自己下面那层：走最外层会在「别人包我们」的情况下自我递归。
-      const inner = original.call(ctx.llm, request, ...rest)
+      // 已学到的参数覆盖（maxTokens/temperature）对直接 stream 调用同样生效。
+      const initialRequest = applyRequestParamCompat(request)
+      const inner = original.call(ctx.llm, initialRequest, ...rest)
       return (async function* guarded() {
         let emitted = false
         // [@ 2026-10-23T23:10:00+08:00 | stream guard漏检finish chunk错误,429不切模型 | 修复 | failover.js#L1145-L1260]
@@ -2212,12 +2761,12 @@ export function createFailover(ctx, deps = {}) {
                 if (target) {
                   const effort = await alignEffort(request, target)
                   const { reasoningEffort: _inheritedEffort, ...requestRest } = request
-                  const nextRequest = {
+                  const nextRequest = applyRequestParamCompat({
                     ...requestRest,
                     provider: target.provider,
                     model: target.model,
                     ...effort === undefined ? {} : { reasoningEffort: effort },
-                  }
+                  })
                   stats.streamRetries += 1
                   note({
                     kind: 'stream-retry',
@@ -2286,12 +2835,12 @@ export function createFailover(ctx, deps = {}) {
           if (!target) throw error
           const effort = await alignEffort(request, target)
           const { reasoningEffort: _inheritedEffort, ...requestRest } = request
-          const nextRequest = {
+          const nextRequest = applyRequestParamCompat({
             ...requestRest,
             provider: target.provider,
             model: target.model,
             ...effort === undefined ? {} : { reasoningEffort: effort },
-          }
+          })
           stats.streamRetries += 1
           note({
             kind: 'stream-retry',
@@ -2348,7 +2897,7 @@ export function createFailover(ctx, deps = {}) {
       // 探测流量：准备阶段的失败也是「这一对不通」，换模型重试同样是错位归因。
       if (isProbeRequest(config)) return original.call(ctx.llm, config, signal, configure)
       try {
-        return await original.call(ctx.llm, config, signal, configure)
+        return await original.call(ctx.llm, applyRequestParamCompat(config), signal, configure)
       } catch (error) {
         if (cfg.enabled === false || cfg.maxPrepareRetries <= 0) throw error
         if (signal?.aborted || config?.signal?.aborted) throw error
@@ -2382,12 +2931,12 @@ export function createFailover(ctx, deps = {}) {
         if (!target) throw error
         const effort = await alignEffort(config, target)
         const { reasoningEffort: _staleEffort, ...configRest } = config
-        const nextConfig = {
+        const nextConfig = applyRequestParamCompat({
           ...configRest,
           provider: target.provider,
           model: target.model,
           ...effort === undefined ? {} : { reasoningEffort: effort },
-        }
+        })
         stats.prepareRetries += 1
         note({
           kind: 'prepare-retry',
@@ -2427,6 +2976,7 @@ export function createFailover(ctx, deps = {}) {
       allowCrossProvider: cfg.allowCrossProvider === true,
       includeAuthAcrossProvider: cfg.includeAuthAcrossProvider === true,
       maxSwitchesPerTurn: cfg.maxSwitchesPerTurn,
+      maxParamRepairs: Math.max(1, Math.floor(Number(cfg.maxParamRepairs) || 2)),
       providerFailThreshold: providerThresholdOf(),
       // 一律切换：默认开。`codes` 只在 routeAllErrors=false 时才有判定意义，
       // 两个字段一起给出来，避免看 `codes` 以为某些码不会切。
@@ -2504,6 +3054,29 @@ export function createFailover(ctx, deps = {}) {
         effort: pin.effort ?? null,
         sticky: pin.sticky === true,
       })),
+      // 参数兼容：每个 route 学到的 maxTokens 上限 / 是否去掉 temperature。
+      paramOverrides: [...paramOverrides.entries()].map(([key, value]) => ({
+        route: key.replace(SEP, '/'),
+        maxTokensCap: value.maxTokensCap ?? null,
+        dropTemperature: value.dropTemperature === true,
+        updatedAt: value.updatedAt ?? null,
+      })),
+      // 已发起、尚未被 assistant/message 确认落地的切换（landed 对账用）。
+      pendingSwitches: [...pendingSwitches.entries()].map(([sessionId, value]) => ({
+        sessionId,
+        turn: value.turn,
+        from: value.from ? `${value.from.provider}/${value.from.model}` : null,
+        to: `${value.to.provider}/${value.to.model}`,
+        at: value.at,
+      })),
+      lastLanded: [...lastLanded.entries()].map(([sessionId, value]) => ({
+        sessionId,
+        provider: value.provider,
+        model: value.model,
+        from: value.from ? `${value.from.provider}/${value.from.model}` : null,
+        turn: value.turn,
+        at: value.at,
+      })),
     }
   }
 
@@ -2519,6 +3092,9 @@ export function createFailover(ctx, deps = {}) {
     }
     if (Number.isFinite(patch.maxSwitchesPerTurn) && patch.maxSwitchesPerTurn >= 0) {
       cfg.maxSwitchesPerTurn = Math.floor(patch.maxSwitchesPerTurn)
+    }
+    if (Number.isFinite(patch.maxParamRepairs) && patch.maxParamRepairs >= 1) {
+      cfg.maxParamRepairs = Math.floor(patch.maxParamRepairs)
     }
     // 阈值下限 2：设成 1 等于「第一个失败就跨厂商」，会把偶发限流当成网关故障。
     if (Number.isFinite(patch.providerFailThreshold) && patch.providerFailThreshold >= 2) {
@@ -2564,6 +3140,7 @@ export function createFailover(ctx, deps = {}) {
     turnSwitches.clear()
     userPicks.clear()
     lastRoutes.clear()
+    paramRepairs.clear()
     return status()
   }
 
@@ -2643,6 +3220,7 @@ export function createFailover(ctx, deps = {}) {
     const snapshot = {
       cooldown: cooldowns.get(routeKey),
       pin: pins.get(probeId),
+      pending: pendingSwitches.get(probeId),
       turn: turnSwitches.get(turnKey),
       stats: { ...stats, errorCodes: { ...stats.errorCodes }, recent: undefined },
       recentLength: stats.recent.length,
@@ -2664,6 +3242,8 @@ export function createFailover(ctx, deps = {}) {
       else cooldowns.set(routeKey, snapshot.cooldown)
       if (snapshot.pin === undefined) pins.delete(probeId)
       else pins.set(probeId, snapshot.pin)
+      if (snapshot.pending === undefined) pendingSwitches.delete(probeId)
+      else pendingSwitches.set(probeId, snapshot.pending)
       if (snapshot.turn === undefined) turnSwitches.delete(turnKey)
       else turnSwitches.set(turnKey, snapshot.turn)
       for (const key of Object.keys(snapshot.stats)) {
@@ -2712,6 +3292,9 @@ export function createFailover(ctx, deps = {}) {
       disposeRequest?.()
     } catch {}
     try {
+      disposeSessionEvents?.()
+    } catch {}
+    try {
       disposeStreamGuard?.()
     } catch {}
     try {
@@ -2738,6 +3321,8 @@ export function createFailover(ctx, deps = {}) {
     pickRoute: (current, options = {}) => pick(current, options),
     // 当前上下文读数（排障/测试用；0 表示还没拿到宿主 usage）
     contextTokensOf: (agentOrSessionId) => readContextTokens(agentOrSessionId),
+    // 诊断用：某个 route 当前学到的参数覆盖（maxTokensCap / dropTemperature）。
+    paramOverrideOf: (provider, model) => paramOverrideOf({ provider, model }),
     dispose,
     selfTest,
     config: cfg,
